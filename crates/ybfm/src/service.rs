@@ -30,6 +30,7 @@ pub fn run(paths: &Paths) -> io::Result<()> {
         Err(TryLockError::WouldBlock) => return Ok(()),
         Err(TryLockError::Error(e)) => return Err(e),
     }
+    fs::write(paths.build(), paths.stamp.to_string())?;
     let args = std::env::var(MPV_ARGS).unwrap_or_default();
     let args = args.split_whitespace().map(str::to_owned).collect();
     let store = Store::new(&paths.config, &paths.data);
@@ -70,10 +71,14 @@ fn serve(mut connection: Connection, handle: &Handle) -> io::Result<()> {
     }
 }
 
-/// 连接后台，没有运行就先启动。
+/// 连接后台，没有运行就先启动，比当前程序旧就先换掉。
 pub fn connect(paths: &Paths) -> io::Result<Connection> {
-    if let Ok(connection) = Connection::open(&paths.socket()) {
-        return Ok(connection);
+    if let Ok(mut connection) = Connection::open(&paths.socket()) {
+        if !outdated(paths) {
+            return Ok(connection);
+        }
+        connection.request(&Request::Shutdown)?;
+        wait_for_exit(paths)?;
     }
     make_runtime_dir(paths)?;
     let log = File::create(paths.log())?;
@@ -98,6 +103,30 @@ pub fn connect(paths: &Paths) -> io::Result<Connection> {
     }
     let log = fs::read_to_string(paths.log()).unwrap_or_default();
     Err(io::Error::other(format!("后台启动失败：{}", log.trim())))
+}
+
+/// 升级后，之前启动的后台仍是旧程序。只换旧的，免得新旧两个前端互相替换。
+fn outdated(paths: &Paths) -> bool {
+    let running = fs::read_to_string(paths.build())
+        .ok()
+        .and_then(|text| text.parse::<u128>().ok());
+    running.is_none_or(|running| running < paths.stamp)
+}
+
+/// 后台退出时才放开锁。
+fn wait_for_exit(paths: &Paths) -> io::Result<()> {
+    let lock = File::create(paths.lock())?;
+    let end = Instant::now() + START_TIMEOUT;
+    while Instant::now() < end {
+        match lock.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(5)),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(io::Error::other(
+        "旧版后台没有退出，请执行 ybfm quit 后重试",
+    ))
 }
 
 fn make_runtime_dir(paths: &Paths) -> io::Result<()> {

@@ -3,6 +3,7 @@
 use std::env;
 use std::io;
 use std::path::PathBuf;
+use std::time::UNIX_EPOCH;
 
 pub struct Paths {
     pub config: PathBuf,
@@ -11,6 +12,8 @@ pub struct Paths {
     pub runtime: PathBuf,
     /// 用户的配置目录，系统配色从这里读取。
     pub user_config: PathBuf,
+    /// 当前程序文件的修改时间，用来比较新旧。启动时就取，之后文件可能被升级替换。
+    pub stamp: u128,
 }
 
 impl Paths {
@@ -28,6 +31,7 @@ impl Paths {
             data: data.join("ybfm"),
             cache: cache.join("ybfm"),
             runtime: runtime.join("ybfm"),
+            stamp: stamp()?,
         })
     }
 
@@ -43,9 +47,22 @@ impl Paths {
         self.runtime.join("daemon.lock")
     }
 
+    /// 正在运行的后台的 `stamp`。
+    pub fn build(&self) -> PathBuf {
+        self.runtime.join("daemon.build")
+    }
+
     pub fn log(&self) -> PathBuf {
         self.runtime.join("daemon.log")
     }
+}
+
+fn stamp() -> io::Result<u128> {
+    let modified = env::current_exe()?.metadata()?.modified()?;
+    Ok(modified
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos())
 }
 
 fn absolute(name: &str) -> Option<PathBuf> {
