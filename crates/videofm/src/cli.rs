@@ -51,7 +51,7 @@ const HELP: &str = "\
   login / logout   扫码登录或退出 Bilibili 账号
   login youtube [浏览器]
                    使用浏览器里的 YouTube 登录；logout youtube 退出
-  quit             停止播放并退出后台
+  quit             停止播放，退出后台并关闭窗口
   guide            查看供 AI Agent 使用的完整说明
 ";
 
@@ -292,7 +292,7 @@ impl Cli {
     fn quit(&self) -> Outcome {
         service::migrate(&self.paths)?;
         if let Ok(connection) = Connection::open(&self.paths.socket()) {
-            connection.shut_down()?;
+            connection.quit()?;
         }
         if self.json {
             print("{}\n")

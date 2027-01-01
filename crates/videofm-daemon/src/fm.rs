@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
 use videofm_core::{Track, protocol::TrackId};
 
 pub const RECOMMEND: &str = "推荐";
@@ -21,7 +22,7 @@ const SEEDS: [&str; 8] = [
 /// 从最靠前的这么多首里随机挑。
 const WINDOW: usize = 20;
 
-#[derive(Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Pool {
     /// 等着播放的，以及各自在那一批里的名次。
     waiting: Vec<(usize, Track)>,

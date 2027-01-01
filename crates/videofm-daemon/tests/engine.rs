@@ -10,7 +10,7 @@ use videofm_core::protocol::{
     DownloadState, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId, Video,
 };
 use videofm_core::{EndBehavior, FavMode, Sort, Source, Track};
-use videofm_daemon::{Backend, Engine, Handle, Store};
+use videofm_daemon::{Backend, Engine, Handle, Now, Store};
 use videofm_player::Output;
 use videofm_source::{Comments, Error, Poll, Progress, Stream, Ticket, Video as Movie};
 
@@ -914,4 +914,71 @@ fn watching_retries_once() {
     rig.ask(Request::SetSettings { settings });
     thread::sleep(Duration::from_millis(300));
     assert_eq!(rig.ask(Request::Status).settings.volume, 30);
+}
+
+#[test]
+fn restores_progress_and_queue() {
+    let mut rig = Rig::new("session");
+    rig.ask(Request::PlayResults {
+        query: "长集".into(),
+        tracks: results(&rig, "长集"),
+        index: 1,
+    });
+    let track = rig.playing();
+    rig.ask(Request::Enqueue {
+        tracks: results(&rig, "长排队"),
+    });
+    rig.ask(Request::Seek { seconds: 30.0 });
+    rig.close();
+
+    let dir = rig.dir.clone();
+    let rig = Rig::open(dir);
+    let status = rig.ask(Request::Status);
+    assert_eq!(status.playback, Playback::Paused);
+    assert!(status.track.unwrap().same(&track));
+    assert!(
+        (30.0..32.0).contains(&status.position),
+        "{}",
+        status.position
+    );
+    assert_eq!(status.part.unwrap().count, 3);
+    assert_eq!(status.queue.len(), 6);
+    // 还没出声就暂停，也不能丢掉进度
+    rig.ask(Request::Play);
+    rig.ask(Request::Pause);
+    rig.ask(Request::Play);
+    let status = rig.until("接着放", |s| s.playback == Playback::Playing);
+    assert!(
+        (30.0..33.0).contains(&status.position),
+        "{}",
+        status.position
+    );
+    rig.ask(Request::Next);
+    assert_eq!(rig.playing().part, 1);
+}
+
+#[test]
+fn saves_soon_after_a_change() {
+    let rig = Rig::new("crash");
+    rig.ask(Request::Enqueue {
+        tracks: results(&rig, "长"),
+    });
+    rig.playing();
+    thread::sleep(Duration::from_millis(2300));
+    let saved = std::fs::read_to_string(rig.dir.join("session.json")).unwrap();
+    assert!(saved.contains("queue"));
+}
+
+#[test]
+fn quitting_tells_the_windows() {
+    let mut rig = Rig::new("quit");
+    let (window, tray) = (rig.handle.watch(false), rig.handle.observe());
+    rig.fm("长");
+    let title = rig.playing().title;
+    rig.ask(Request::Pause);
+    let paused = |now: Now| now.title.as_ref() == Some(&title) && !now.playing;
+    while !paused(tray.recv_timeout(Duration::from_secs(2)).unwrap()) {}
+    rig.ask(Request::Quit);
+    rig.engine.take().unwrap().join().unwrap();
+    assert!(window.iter().any(|push| push == Push::Quit));
 }

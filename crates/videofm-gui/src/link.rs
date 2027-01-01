@@ -45,6 +45,8 @@ pub struct Link {
     pub events: Receiver<Event>,
     commands: Sender<Request>,
     spectrum: Arc<Spectrum>,
+    /// 用户从托盘或命令行退出了，不能再把后台拉起来。
+    quitting: Arc<AtomicBool>,
 }
 
 struct Spectrum {
@@ -67,7 +69,16 @@ impl Link {
     pub fn new(connect: Connect, waker: Waker) -> Self {
         let (sender, events) = channel();
         let (commands, queue) = channel();
+        let quitting = Arc::new(AtomicBool::new(false));
+        let connect: Connect = {
+            let quitting = quitting.clone();
+            Arc::new(move || match quitting.load(Ordering::Relaxed) {
+                true => Err(io::ErrorKind::NotConnected.into()),
+                false => connect(),
+            })
+        };
         let link = Self {
+            quitting,
             latest: Arc::default(),
             connect,
             waker,
@@ -86,7 +97,12 @@ impl Link {
         link
     }
 
+    pub fn quitting(&self) -> bool {
+        self.quitting.load(Ordering::Relaxed)
+    }
+
     fn watch(&self) {
+        let quitting = self.quitting.clone();
         let (connect, sender, waker, latest) = (
             self.connect.clone(),
             self.sender.clone(),
@@ -99,10 +115,18 @@ impl Link {
                 match connect().and_then(|c| c.watch(false)) {
                     Ok(pushes) => {
                         for push in pushes {
-                            if let Push::Status(status) = push {
-                                reported = false;
-                                lock(&latest).status = Some(status);
-                                waker.wake();
+                            match push {
+                                Push::Status(status) => {
+                                    reported = false;
+                                    lock(&latest).status = Some(status);
+                                    waker.wake();
+                                }
+                                Push::Quit => {
+                                    quitting.store(true, Ordering::Relaxed);
+                                    waker.wake();
+                                    return;
+                                }
+                                Push::Frame { .. } => {}
                             }
                         }
                     }
@@ -246,6 +270,7 @@ impl Link {
         if !wanted || state.running.swap(true, Ordering::Relaxed) {
             return;
         }
+        let quitting = self.quitting.clone();
         let (connect, latest, waker, state) = (
             self.connect.clone(),
             self.latest.clone(),
@@ -258,9 +283,13 @@ impl Link {
                     if !state.visible() {
                         break;
                     }
-                    if let Push::Frame { position, levels } = push {
-                        lock(&latest).frame = Some((position, levels));
-                        waker.wake();
+                    match push {
+                        Push::Frame { position, levels } => {
+                            lock(&latest).frame = Some((position, levels));
+                            waker.wake();
+                        }
+                        Push::Quit => quitting.store(true, Ordering::Relaxed),
+                        Push::Status(_) => {}
                     }
                 }
             }

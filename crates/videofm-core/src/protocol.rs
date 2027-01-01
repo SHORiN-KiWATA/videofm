@@ -122,7 +122,10 @@ pub enum Request {
     CancelDownload {
         track: Track,
     },
+    /// 只退出后台，开着的窗口会重新启动它。换新版时用。
     Shutdown,
+    /// 退出后台，并关掉窗口。
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,7 +156,12 @@ pub enum Response {
 #[serde(rename_all = "snake_case")]
 pub enum Push {
     Status(Box<Status>),
-    Frame { position: f64, levels: Vec<f32> },
+    Frame {
+        position: f64,
+        levels: Vec<f32>,
+    },
+    /// 用户要退出，窗口也该关掉。
+    Quit,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

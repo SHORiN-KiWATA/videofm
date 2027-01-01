@@ -1,6 +1,8 @@
 mod cli;
 mod paths;
 mod service;
+#[cfg(target_os = "linux")]
+mod tray;
 
 use std::process::ExitCode;
 

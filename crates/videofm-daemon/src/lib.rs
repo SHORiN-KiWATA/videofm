@@ -3,8 +3,9 @@
 mod engine;
 mod fm;
 mod login;
+mod session;
 mod store;
 mod video;
 
-pub use engine::{Backend, Engine, Handle};
+pub use engine::{Backend, Engine, Handle, Now};
 pub use store::Store;

@@ -1,6 +1,6 @@
 # 听视频不啦（videofm）使用说明（给 AI Agent）
 
-videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随机播放（随机 FM，越靠前的结果越先播放），也可以搜索后指定播放小说、解说等任意视频的声音。结果不够准时，多加几个关键词，例如 `videofm fm 陈奕迅 十年 现场`。第一次执行命令时后台自动启动，命令结束后继续播放。
+videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随机播放（随机 FM，越靠前的结果越先播放），也可以搜索后指定播放小说、解说等任意视频的声音。结果不够准时，多加几个关键词，例如 `videofm fm 陈奕迅 十年 现场`。第一次执行命令时后台自动启动，命令结束后继续播放。后台退出后会保留进度和播放列表，`videofm play` 可以接着播放。
 
 ## 常用
 
@@ -25,7 +25,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm played           播放历史，最近的在最前；played play 3 播放第 3 首，played clear 清空
     videofm history          查看搜索过的关键词，history clear 清空
     videofm gui              打开界面（会一直占用终端，直到关窗）
-    videofm quit             停止播放并退出后台
+    videofm quit             停止播放，退出后台并关闭窗口
 
 ## 收藏
 

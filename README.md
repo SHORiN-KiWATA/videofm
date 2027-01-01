@@ -24,7 +24,8 @@ paru -S videofm-bin
 
 - 打开界面：`videofm gui`；命令行用法：`videofm help`；给 AI Agent 的说明：`videofm guide`
 - 登录 Bilibili（可选）：在引导页或设置中扫码，或执行 `videofm login`
-- 关掉窗口后继续播放，`videofm quit` 才会停止
+- 关掉窗口后继续在托盘里运行：左键打开窗口，中键播放或暂停，右键菜单里可以退出。`videofm quit` 也能退出
+- 播放进度和播放列表会保存，下次打开时从原处继续
 
 ## 结构
 

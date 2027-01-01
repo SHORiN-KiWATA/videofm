@@ -20,6 +20,7 @@ use videofm_source::{Comments, Error, MAX_PAGE, Poll, Progress, Sources, Stream,
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
 use crate::login::{Attempt, Update};
+use crate::session::Session;
 use crate::store::Account as Saved;
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -36,6 +37,9 @@ const MAX_SEARCHES: usize = 10;
 /// 重新取直链之后又放了这么多秒，再断开就再取一次。
 const RETRY_AGAIN: f64 = 30.0;
 const MAX_PLAYED: usize = 100;
+/// 播放时隔多久存一次进度；有别的变化时只等一小会儿，好把连着的几次合成一次。
+const SAVE_PROGRESS: Duration = Duration::from_secs(30);
+const SAVE_SOON: Duration = Duration::from_secs(2);
 /// 播过几秒之后，「上一首」先回到开头。
 const RESTART_AFTER: f64 = 4.0;
 
@@ -114,6 +118,7 @@ enum Message {
         spectrum: bool,
         sender: Sender<Push>,
     },
+    Observe(Sender<Now>),
     Player(Event),
     Found {
         search: u64,
@@ -134,6 +139,13 @@ enum Message {
     Download(u64, DownloadState),
 }
 
+/// 正在放什么，给托盘显示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Now {
+    pub title: Option<String>,
+    pub playing: bool,
+}
+
 /// 引擎的入口，可以随意复制给各个连接。
 #[derive(Clone)]
 pub struct Handle(Sender<Message>);
@@ -151,6 +163,13 @@ impl Handle {
     pub fn watch(&self, spectrum: bool) -> Receiver<Push> {
         let (sender, receiver) = channel();
         let _ = self.0.send(Message::Watch { spectrum, sender });
+        receiver
+    }
+
+    /// 换了一首、播放或暂停时收到通知。
+    pub fn observe(&self) -> Receiver<Now> {
+        let (sender, receiver) = channel();
+        let _ = self.0.send(Message::Observe(sender));
         receiver
     }
 }
@@ -245,6 +264,10 @@ pub struct Engine {
     timer: Option<(Instant, u32)>,
     watchers: Vec<Watcher>,
     dirty: bool,
+    observer: Option<(Sender<Now>, Now)>,
+
+    /// 什么时候把播放进度存下来。
+    save_at: Option<Instant>,
 }
 
 impl Engine {
@@ -296,7 +319,7 @@ impl Engine {
                 }
             });
         }
-        let engine = Self {
+        let mut engine = Self {
             backend,
             store,
             inbox,
@@ -349,7 +372,12 @@ impl Engine {
             timer: None,
             watchers: Vec::new(),
             dirty: false,
+            observer: None,
+            save_at: None,
         };
+        if let Some(session) = engine.store.load_session()? {
+            engine.restore(session);
+        }
         Ok((engine, handle))
     }
 
@@ -365,7 +393,13 @@ impl Engine {
                     .map_err(|_| RecvTimeoutError::Disconnected),
             };
             match message {
-                Ok(Message::Request(Request::Shutdown, reply)) => {
+                Ok(Message::Request(request @ (Request::Shutdown | Request::Quit), reply)) => {
+                    if request == Request::Quit {
+                        for watcher in &self.watchers {
+                            let _ = watcher.sender.send(Push::Quit);
+                        }
+                    }
+                    self.save_session();
                     self.player.stop();
                     self.video = None;
                     self.stop_downloads();
@@ -388,24 +422,112 @@ impl Engine {
             if std::mem::take(&mut self.dirty) {
                 self.push_status();
             }
+            self.tell_observer();
+            self.keep_session();
         }
     }
 
-    /// 最多等多久。没有人看、也没有定时的时候一直等，不占处理器。
+    fn tell_observer(&mut self) {
+        let Some((sender, last)) = &mut self.observer else {
+            return;
+        };
+        let now = Now {
+            title: self.track.as_ref().map(|t| t.title.clone()),
+            playing: matches!(self.playback, Playback::Playing | Playback::Loading),
+        };
+        if now != *last {
+            let _ = sender.send(now.clone());
+            *last = now;
+        }
+    }
+
+    // ---- 播放进度存档 ----
+
+    fn save_within(&mut self, limit: Duration) {
+        let at = Instant::now() + limit;
+        self.save_at = Some(self.save_at.map_or(at, |old| old.min(at)));
+    }
+
+    fn keep_session(&mut self) {
+        if self.save_at.is_some_and(|at| Instant::now() >= at) {
+            self.save_session();
+        }
+        if self.playback == Playback::Playing || self.video.is_some() {
+            self.save_within(SAVE_PROGRESS);
+        }
+    }
+
+    fn save_session(&mut self) {
+        self.save_at = None;
+        let session = Session {
+            mode: self.mode.clone(),
+            track: self.track.clone(),
+            position: self.now(),
+            duration: self.duration,
+            parts: self.parts.clone(),
+            picked: self.picked,
+            aside: self.aside.clone(),
+            queue: self.queue.clone(),
+            results: self.results.clone(),
+            history: self.history.clone(),
+            upcoming: self.upcoming.clone(),
+            pool: self.pool.clone(),
+            page: self.page,
+        };
+        // 没存上不影响播放
+        if let Err(e) = self.store.save_session(&session) {
+            eprintln!("播放进度保存失败：{e}");
+        }
+    }
+
+    /// 停在上次的位置，等用户按播放。
+    fn restore(&mut self, session: Session) {
+        if session.track.is_some() {
+            self.playback = Playback::Paused;
+        }
+        self.mode = session.mode;
+        self.track = session.track;
+        self.position = session.position;
+        self.duration = session.duration;
+        // 已经放完的从头开始
+        self.resume_at = match session.position < session.duration {
+            true => session.position,
+            false => 0.0,
+        };
+        self.parts = session.parts;
+        self.picked = session.picked;
+        self.aside = session.aside;
+        self.queue = session.queue;
+        self.results = session.results;
+        self.history = session.history;
+        self.upcoming = session.upcoming;
+        self.pool = session.pool;
+        self.page = session.page;
+    }
+
+    /// 最多等多久。没有人看的时候尽量一直等，不占处理器。
     fn wait(&self) -> Option<Duration> {
         if self.spectrum_on {
             return Some(FRAME);
         }
         let active =
             self.playback == Playback::Playing || self.timer.is_some() || self.video.is_some();
-        if active && !self.watchers.is_empty() {
-            return Some(TICK);
-        }
-        self.timer
-            .map(|(end, _)| end.saturating_duration_since(Instant::now()))
+        let until = |at: Instant| at.saturating_duration_since(Instant::now());
+        [
+            (active && !self.watchers.is_empty()).then_some(TICK),
+            self.timer.map(|(end, _)| until(end)),
+            self.save_at.map(until),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn handle(&mut self, message: Message) {
+        // 只是查询状态时没有变化可存
+        if !matches!(message, Message::Request(Request::Status, _)) {
+            self.save_within(SAVE_SOON);
+        }
         match message {
             Message::Request(Request::Describe { track }, reply) => self.describe(track, reply),
             Message::Request(
@@ -433,6 +555,7 @@ impl Engine {
                 self.watchers.push(Watcher { spectrum, sender });
                 self.dirty = true;
             }
+            Message::Observe(sender) => self.observer = Some((sender, Now::default())),
             Message::Player(event) => self.player_event(event),
             Message::Found { search, result } if search == self.search => self.found(result),
             Message::Found { .. } => {}
@@ -476,7 +599,8 @@ impl Engine {
             | Request::Watch { .. }
             | Request::Describe { .. }
             | Request::Search { .. }
-            | Request::Shutdown => {}
+            | Request::Shutdown
+            | Request::Quit => {}
             Request::Fm { query } => self.start_fm(query.trim()),
             Request::PlayResults {
                 query,
@@ -1174,6 +1298,7 @@ impl Engine {
             }
             Playback::Loading => {
                 self.halt();
+                self.resume_at = self.position;
                 self.want_next = false;
                 self.playback = Playback::Paused;
             }

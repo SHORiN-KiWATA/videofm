@@ -60,6 +60,16 @@ impl Connection {
         self.reader.read_line(&mut String::new()).map(drop)
     }
 
+    /// 退出后台和窗口。
+    pub fn quit(mut self) -> io::Result<()> {
+        match self.request(&Request::Quit) {
+            // 旧版不认识这个请求
+            Ok(Response::Error(_)) => self.shut_down(),
+            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => Err(e),
+            _ => Ok(()),
+        }
+    }
+
     /// 改为持续接收状态。
     pub fn watch(mut self, spectrum: bool) -> io::Result<impl Iterator<Item = Push>> {
         self.send(&Request::Watch { spectrum })?;

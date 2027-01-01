@@ -14,6 +14,8 @@ pub struct Paths {
     pub old: [PathBuf; 3],
     /// 用户的配置目录，系统配色从这里读取。
     pub user_config: PathBuf,
+    /// 当前程序文件。启动时就取，被升级替换后再取会带上「已删除」的标记。
+    pub exe: PathBuf,
     /// 当前程序文件的修改时间，用来比较新旧。启动时就取，之后文件可能被升级替换。
     pub stamp: u128,
 }
@@ -34,6 +36,7 @@ impl Paths {
             data: data.join("videofm"),
             cache: cache.join("videofm"),
             runtime: runtime.join("videofm"),
+            exe: env::current_exe()?,
             stamp: stamp()?,
         })
     }

@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use videofm_core::protocol::TrackId;
 use videofm_core::{Favorite, Settings, Track};
 
+use crate::session::Session;
+
 /// Bilibili 的登录信息。`cookie` 等同于密码，不能出现在日志和状态里。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -23,6 +25,7 @@ pub struct Store {
     disliked: PathBuf,
     account: PathBuf,
     browser: PathBuf,
+    session: PathBuf,
 }
 
 impl Store {
@@ -35,6 +38,7 @@ impl Store {
             disliked: data_dir.join("disliked.json"),
             account: data_dir.join("bilibili.json"),
             browser: data_dir.join("youtube.json"),
+            session: data_dir.join("session.json"),
         }
     }
 
@@ -109,6 +113,14 @@ impl Store {
             Some(browser) => write(&self.browser, browser),
             None => remove(&self.browser),
         }
+    }
+
+    pub fn load_session(&self) -> io::Result<Option<Session>> {
+        read(&self.session)
+    }
+
+    pub fn save_session(&self, session: &Session) -> io::Result<()> {
+        write(&self.session, session)
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {

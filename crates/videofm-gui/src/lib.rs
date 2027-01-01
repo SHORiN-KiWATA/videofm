@@ -92,8 +92,14 @@ pub fn run(connect: Connect, covers: PathBuf, config: PathBuf) -> Result<(), Str
 }
 
 /// 显示给用户看的名称。
-const NAME: &str = "听视频不啦";
+pub const NAME: &str = "听视频不啦";
 const LOGO: &[u8] = include_bytes!("../../../assets/icons/256.png");
+
+/// 程序图标，48×48，每像素四字节 RGBA。
+pub fn icon() -> Vec<u8> {
+    let png = include_bytes!("../../../assets/icons/48.png");
+    Bitmap::from_png(png).expect("内置图标有效").rgba().to_vec()
+}
 
 pub struct Gui {
     logo: Bitmap,
@@ -158,7 +164,8 @@ pub struct Gui {
 impl App for Gui {
     fn update(&mut self, app: &mut AppControl<'_>) {
         // 不退出的话，没有窗口的进程会一直占着，之后再启动都会交给它，什么也不出现
-        if app.windows().is_empty() {
+        let quitting = self.parts.as_ref().is_some_and(|(link, _)| link.quitting());
+        if quitting || app.windows().is_empty() {
             app.quit();
             return;
         }

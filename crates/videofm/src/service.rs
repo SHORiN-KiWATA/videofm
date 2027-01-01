@@ -7,6 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,8 @@ use videofm_source::Sources;
 
 use crate::paths::Paths;
 
+/// 退出时最多等窗口这么久，让它们收到通知。
+const FAREWELL: Duration = Duration::from_secs(1);
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 设为 `null` 时不出声，供测试使用。
@@ -28,10 +31,19 @@ pub fn run(paths: &Paths) -> io::Result<()> {
     migrate(paths)?;
     make_runtime_dir(paths)?;
     let lock = File::create(paths.lock())?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => return Ok(()),
-        Err(TryLockError::Error(e)) => return Err(e),
+    let end = Instant::now() + START_TIMEOUT;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            // 占着锁却连不上，是正在退出，等它让出来
+            Err(TryLockError::WouldBlock) => {
+                if Connection::open(&paths.socket()).is_ok() || Instant::now() >= end {
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
     }
     fs::write(paths.build(), paths.stamp.to_string())?;
     let output = match std::env::var(OUTPUT).as_deref() {
@@ -41,21 +53,29 @@ pub fn run(paths: &Paths) -> io::Result<()> {
     let store = Store::new(&paths.config, &paths.data);
     let (engine, handle) = Engine::new(Arc::new(Sources::default()), store, output)?;
     let listener = videofm_ipc::listen(&paths.socket())?;
+    #[cfg(target_os = "linux")]
+    crate::tray::show(handle.clone(), paths.exe.clone());
+    let watching = Arc::new(AtomicUsize::new(0));
+    let count = watching.clone();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let handle = handle.clone();
+            let (handle, count) = (handle.clone(), count.clone());
             thread::spawn(move || {
                 if let Ok(connection) = Connection::new(stream) {
-                    let _ = serve(connection, &handle);
+                    let _ = serve(connection, &handle, &count);
                 }
             });
         }
     });
     engine.run();
+    let end = Instant::now() + FAREWELL;
+    while watching.load(Ordering::Acquire) > 0 && Instant::now() < end {
+        thread::sleep(Duration::from_millis(5));
+    }
     fs::remove_file(paths.socket())
 }
 
-fn serve(mut connection: Connection, handle: &Handle) -> io::Result<()> {
+fn serve(mut connection: Connection, handle: &Handle, watching: &AtomicUsize) -> io::Result<()> {
     loop {
         let request = match connection.receive() {
             Ok(Some(request)) => request,
@@ -67,10 +87,11 @@ fn serve(mut connection: Connection, handle: &Handle) -> io::Result<()> {
             Err(e) => return Err(e),
         };
         if let Request::Watch { spectrum } = request {
-            for push in handle.watch(spectrum) {
-                connection.send(&push)?;
-            }
-            return Ok(());
+            watching.fetch_add(1, Ordering::AcqRel);
+            let mut pushes = handle.watch(spectrum).into_iter();
+            let result = pushes.try_for_each(|push| connection.send(&push));
+            watching.fetch_sub(1, Ordering::AcqRel);
+            return result;
         }
         connection.send(&handle.request(request))?;
     }
