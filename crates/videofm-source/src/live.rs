@@ -12,6 +12,8 @@ pub const OFFLINE: &str = "直播间未开播";
 const API: &str = "https://api.live.bilibili.com/xlive/web-room";
 /// 原画。没有登录时网站会自动降低。
 const BEST: &str = "10000";
+/// 网站转码过的最高一档，所有有转码的直播间都有。
+const LOWER: &str = "250";
 
 impl Bilibili {
     /// 只列出正在直播的。关键词也可以是直播间的链接或房间号。
@@ -59,44 +61,30 @@ impl Bilibili {
         Ok(room.ok_or_else(|| bad("直播间不存在"))?.take())
     }
 
-    /// 内容相同的几个地址，以及实际的清晰度。
-    fn live_urls(&self, track: &Track, audio: bool) -> Result<(Vec<String>, u64), Error> {
+    fn live_streams(&self, track: &Track, audio: bool, quality: &str) -> Result<Value, Error> {
         let query = [
             ("room_id", track.id.as_str()),
-            ("protocol", "0"),
-            ("format", "0"),
+            ("protocol", "0,1"),
+            ("format", "0,2"),
             ("codec", "0"),
-            ("qn", BEST),
+            ("qn", quality),
             ("platform", "web"),
             ("ptype", "8"),
             ("only_audio", if audio { "1" } else { "0" }),
         ];
-        let data = self.get_url(&format!("{API}/v2/index/getRoomPlayInfo"), &query)?;
+        let mut data = self.get_url(&format!("{API}/v2/index/getRoomPlayInfo"), &query)?;
         // 0 是未开播，2 是轮播录像
         if data["live_status"] != 1 {
             return Err(Error(OFFLINE.into()));
         }
-        let stream = &data["playurl_info"]["playurl"]["stream"][0];
-        let codec = &stream["format"][0]["codec"][0];
-        let base = codec["base_url"].as_str().unwrap_or_default();
-        let hosts = codec["url_info"].as_array().into_iter().flatten();
-        let urls: Vec<String> = hosts
-            .filter_map(|u| {
-                Some(format!(
-                    "{}{base}{}",
-                    u["host"].as_str()?,
-                    u["extra"].as_str()?
-                ))
-            })
-            .collect();
-        if base.is_empty() || urls.is_empty() {
-            return Err(bad("该直播间无法播放，可能已加密或仅限付费观看"));
-        }
-        Ok((urls, codec["current_qn"].as_u64().unwrap_or(0)))
+        Ok(data["playurl_info"]["playurl"]["stream"].take())
     }
 
     pub fn listen_live(&self, track: &Track) -> Result<Stream, Error> {
-        let (urls, _) = self.live_urls(track, true)?;
+        let urls = addresses(&self.live_streams(track, true, BEST)?, "flv");
+        if urls.is_empty() {
+            return Err(unavailable());
+        }
         // 资料取不到也不影响收听
         let room = self.room(&track.id).unwrap_or_default();
         let about = room["description"].as_str().unwrap_or_default();
@@ -112,15 +100,60 @@ impl Bilibili {
         })
     }
 
+    /// 延迟低的 FLV 优先。有的直播间原画 FLV 只有声音，这时换 HLS，再不行就降低清晰度。
     pub fn watch_live(&self, track: &Track) -> Result<Video, Error> {
-        let (urls, _) = self.live_urls(track, false)?;
+        let best = self.live_streams(track, false, BEST)?;
+        let flv = addresses(&best, "flv");
+        let found = self.with_picture(&flv);
+        let found = found.or_else(|| addresses(&best, "fmp4").into_iter().next());
+        let found = found.or_else(|| {
+            let lower = self.live_streams(track, false, LOWER).ok()?;
+            self.with_picture(&addresses(&lower, "flv"))
+        });
         Ok(Video {
-            url: urls.into_iter().next().unwrap_or_default(),
+            // 都没查到画面时，至少还有声音
+            url: found
+                .or_else(|| flv.into_iter().next())
+                .ok_or_else(unavailable)?,
             headers: headers(),
             live: true,
             ..Video::default()
         })
     }
+
+    /// 第一个连得上、有画面的 FLV 地址。
+    fn with_picture(&self, urls: &[String]) -> Option<String> {
+        let has = |url: &&String| self.head(url).is_some_and(|head| has_picture(&head));
+        urls.iter().find(has).cloned()
+    }
+}
+
+fn unavailable() -> Error {
+    bad("该直播间无法播放，可能已加密或仅限付费观看")
+}
+
+/// 某种格式的几个地址，内容相同。
+fn addresses(streams: &Value, format: &str) -> Vec<String> {
+    let all = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let mut formats = all(streams).into_iter().flat_map(|s| all(&s["format"]));
+    let Some(found) = formats.find(|f| f["format_name"] == format) else {
+        return Vec::new();
+    };
+    let codec = &found["codec"][0];
+    let Some(base) = codec["base_url"].as_str().filter(|b| !b.is_empty()) else {
+        return Vec::new();
+    };
+    let address = |u: &Value| {
+        let (host, extra) = (u["host"].as_str()?, u["extra"].as_str()?);
+        Some(format!("{host}{base}{extra}"))
+    };
+    let hosts = codec["url_info"].as_array().into_iter().flatten();
+    hosts.filter_map(address).collect()
+}
+
+/// FLV 文件头里标明了有没有画面。
+fn has_picture(head: &[u8; 5]) -> bool {
+    head.starts_with(b"FLV") && head[4] & 1 == 1
 }
 
 /// 搜索结果和直播间资料的字段大多一样。
@@ -193,6 +226,33 @@ mod tests {
         assert_eq!(room_number(" 6 "), Some("6"));
         assert_eq!(room_number("2077 直播"), None);
         assert_eq!(room_number(""), None);
+    }
+
+    #[test]
+    fn tells_streams_without_picture() {
+        assert!(has_picture(b"FLV\x01\x05"));
+        assert!(!has_picture(b"FLV\x01\x04"));
+        assert!(!has_picture(b"<html"));
+    }
+
+    #[test]
+    fn picks_addresses_by_format() {
+        let codec = |base| {
+            serde_json::json!([{ "base_url": base, "url_info": [
+                { "host": "https://a", "extra": "?1" }, { "host": "https://b", "extra": "?2" },
+            ]}])
+        };
+        let streams = serde_json::json!([
+            { "format": [{ "format_name": "flv", "codec": codec("/x.flv") }] },
+            { "format": [{ "format_name": "fmp4", "codec": codec("/x.m3u8") }] },
+        ]);
+        assert_eq!(
+            addresses(&streams, "flv"),
+            ["https://a/x.flv?1", "https://b/x.flv?2"]
+        );
+        assert_eq!(addresses(&streams, "fmp4")[0], "https://a/x.m3u8?1");
+        assert!(addresses(&streams, "ts").is_empty());
+        assert!(addresses(&Value::Null, "flv").is_empty());
     }
 
     #[test]

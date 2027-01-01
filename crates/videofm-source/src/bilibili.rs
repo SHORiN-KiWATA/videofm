@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -106,6 +107,16 @@ impl Bilibili {
         let cookie = self.cookie()?;
         let (body, _) = self.fetch(url, query, &cookie)?;
         unwrap(body)
+    }
+
+    /// 内容的开头几个字节，用来判断格式。
+    pub(crate) fn head(&self, url: &str) -> Option<[u8; 5]> {
+        let request = self.agent.get(url).header("Referer", REFERER).config();
+        let request = request.timeout_global(Some(Duration::from_secs(4))).build();
+        let mut head = [0; 5];
+        let mut response = request.call().ok()?;
+        (response.body_mut().as_reader().read_exact(&mut head)).ok()?;
+        Some(head)
     }
 
     /// 返回内容，以及服务器要求保存的 cookie。
