@@ -4,6 +4,7 @@ mod covers;
 mod draw;
 mod gtk;
 mod link;
+mod login;
 mod look;
 mod panels;
 mod player;
@@ -42,7 +43,9 @@ const HOLD: Duration = Duration::from_millis(400);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Panel {
     Onboarding,
+    Login,
     Search,
+    History,
     Info,
     Favorites,
     Settings,
@@ -108,6 +111,13 @@ pub struct Gui {
     minutes: String,
     info: Option<Track>,
     details: HashMap<TrackId, Result<Details, String>>,
+
+    /// 引导已经走到登录这一步。
+    guide_login: bool,
+    /// 这次打开登录页之后，后台已经开始新的登录。
+    login_started: bool,
+    login_hovered: bool,
+    qr: Option<(String, login::Qr)>,
 
     folded: HashSet<String>,
     selecting: bool,
@@ -207,6 +217,10 @@ impl Gui {
             minutes: String::new(),
             info: None,
             details: HashMap::new(),
+            guide_login: false,
+            login_started: false,
+            login_hovered: false,
+            qr: None,
             folded: HashSet::new(),
             selecting: false,
             selected: HashSet::new(),
@@ -327,6 +341,7 @@ impl Gui {
         }
         self.connection_error = None;
         self.status = Some(status);
+        self.follow_login(ui);
     }
 
     /// 换歌时窗口的颜色慢慢过渡。
@@ -373,6 +388,11 @@ impl Gui {
                 self.selected.clear();
                 self.renaming = None;
                 self.hovered_row = None;
+            }
+            Some(Panel::History) => self.hovered_row = None,
+            Some(Panel::Login) => {
+                self.qr = None;
+                self.send(Request::CancelLogin);
             }
             Some(Panel::Info) => self.info = None,
             _ => {}

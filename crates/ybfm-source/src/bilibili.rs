@@ -1,19 +1,45 @@
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::Agent;
 use ybfm_core::{Source, Track};
 
-use crate::{Error, Hit, Stream};
+use crate::{Error, Stream};
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.bilibili.com/";
 const API: &str = "https://api.bilibili.com/x";
+const QR: &str = "https://passport.bilibili.com/x/passport-login/web/qrcode";
+
+/// 一次扫码登录。
+#[derive(Debug, Clone)]
+pub struct Ticket {
+    /// 二维码的内容。
+    pub url: String,
+    key: String,
+}
+
+impl Ticket {
+    pub fn new(url: String, key: String) -> Self {
+        Self { url, key }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Poll {
+    Waiting,
+    /// 已扫码，还没有确认。
+    Scanned,
+    Expired,
+    /// 登录成功，内容是要保存的登录信息。
+    Done(String),
+}
 
 pub struct Bilibili {
     agent: Agent,
-    cookie: Mutex<Option<String>>,
+    device: Mutex<Option<String>>,
+    login: Mutex<Option<String>>,
 }
 
 impl Default for Bilibili {
@@ -24,56 +50,98 @@ impl Default for Bilibili {
             .build();
         Self {
             agent: config.into(),
-            cookie: Mutex::new(None),
+            device: Mutex::new(None),
+            login: Mutex::new(None),
         }
     }
 }
 
 impl Bilibili {
-    /// 匿名访问也要带设备标识，否则搜索会被拦。只取一次，失败时下次再取。
-    fn cookie(&self) -> Result<String, Error> {
-        let mut slot = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cookie) = &*slot {
-            return Ok(cookie.clone());
+    /// 设备标识，缺了搜索会被拦。只取一次，失败时下次再取。
+    fn device(&self) -> Result<String, Error> {
+        let mut slot = lock(&self.device);
+        if let Some(device) = &*slot {
+            return Ok(device.clone());
         }
-        let data = self.fetch("/frontend/finger/spi", &[], "")?;
+        let (body, _) = self.fetch(&format!("{API}/frontend/finger/spi"), &[], "")?;
+        let data = unwrap(body)?;
         let id = data["b_3"].as_str().ok_or_else(|| bad("缺少设备标识"))?;
-        let cookie = format!("buvid3={id}");
-        *slot = Some(cookie.clone());
-        Ok(cookie)
+        let device = format!("buvid3={id}");
+        *slot = Some(device.clone());
+        Ok(device)
     }
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Error> {
-        let cookie = self.cookie()?;
-        self.fetch(path, query, &cookie)
+        let mut cookie = self.device()?;
+        if let Some(login) = &*lock(&self.login) {
+            cookie = format!("{cookie}; {login}");
+        }
+        let (body, _) = self.fetch(&format!("{API}{path}"), query, &cookie)?;
+        unwrap(body)
     }
 
-    fn fetch(&self, path: &str, query: &[(&str, &str)], cookie: &str) -> Result<Value, Error> {
+    /// 返回内容，以及服务器要求保存的 cookie。
+    fn fetch(
+        &self,
+        url: &str,
+        query: &[(&str, &str)],
+        cookie: &str,
+    ) -> Result<(Value, Vec<String>), Error> {
         let mut request = self
             .agent
-            .get(format!("{API}{path}"))
+            .get(url)
             .header("Referer", REFERER)
             .query_pairs(query.iter().copied());
         if !cookie.is_empty() {
             request = request.header("Cookie", cookie);
         }
-        let mut body: Value = request
-            .call()
-            .and_then(|mut r| r.body_mut().read_json())
-            .map_err(|e| bad(&e.to_string()))?;
-        match body["code"].as_i64() {
-            Some(0) => Ok(body["data"].take()),
-            Some(-404 | 62002) => Err(bad("视频已失效")),
-            code => Err(bad(&format!(
-                "{} ({})",
-                body["message"].as_str().unwrap_or("未知错误"),
-                code.unwrap_or(-1)
-            ))),
+        let mut response = request.call().map_err(|e| bad(&e.to_string()))?;
+        let cookies = (response.headers().get_all("set-cookie").iter())
+            .filter_map(|v| Some(v.to_str().ok()?.split(';').next()?.trim().to_owned()))
+            .collect();
+        let body = response.body_mut().read_json();
+        Ok((body.map_err(|e| bad(&e.to_string()))?, cookies))
+    }
+
+    pub fn set_login(&self, cookie: Option<String>) {
+        *lock(&self.login) = cookie;
+    }
+
+    pub fn login_start(&self) -> Result<Ticket, Error> {
+        let (body, _) = self.fetch(&format!("{QR}/generate"), &[], "")?;
+        let data = unwrap(body)?;
+        match (data["url"].as_str(), data["qrcode_key"].as_str()) {
+            (Some(url), Some(key)) => Ok(Ticket::new(url.into(), key.into())),
+            _ => Err(bad("未能获取二维码")),
         }
     }
 
+    pub fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error> {
+        let query = [("qrcode_key", ticket.key.as_str())];
+        let (body, cookies) = self.fetch(&format!("{QR}/poll"), &query, "")?;
+        let data = unwrap(body)?;
+        match data["code"].as_i64() {
+            Some(0) if cookies.iter().any(|c| c.starts_with("SESSDATA=")) => {
+                Ok(Poll::Done(cookies.join("; ")))
+            }
+            Some(86101) => Ok(Poll::Waiting),
+            Some(86090) => Ok(Poll::Scanned),
+            Some(86038) => Ok(Poll::Expired),
+            _ => Err(bad(data["message"].as_str().unwrap_or("登录失败"))),
+        }
+    }
+
+    pub fn account(&self, cookie: &str) -> Result<Option<String>, Error> {
+        let (body, _) = self.fetch(&format!("{API}/web-interface/nav"), &[], cookie)?;
+        if body["code"] == -101 {
+            return Ok(None);
+        }
+        let data = unwrap(body)?;
+        Ok(data["uname"].as_str().map(str::to_owned))
+    }
+
     /// 按相关度搜索音乐区。
-    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
+    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Track>, Error> {
         let data = self.get(
             "/web-interface/search/type",
             // tids=3 是音乐区
@@ -86,19 +154,11 @@ impl Bilibili {
                 ("order", "totalrank"),
             ],
         )?;
-        let text = |item: &Value, key: &str| item[key].as_str().unwrap_or_default().to_owned();
         Ok(data["result"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|item| {
-                Some(Hit {
-                    track: parse_track(item)?,
-                    plays: item["play"].as_u64().unwrap_or(0),
-                    about: format!("{} {}", text(item, "tag"), text(item, "description")),
-                    talk: matches!(item["typename"].as_str(), Some("音乐教学" | "乐评盘点")),
-                })
-            })
+            .filter_map(parse_track)
             .collect())
     }
 
@@ -123,6 +183,22 @@ impl Bilibili {
             quality,
             description: view["desc"].as_str().unwrap_or_default().trim().to_owned(),
         })
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn unwrap(mut body: Value) -> Result<Value, Error> {
+    match body["code"].as_i64() {
+        Some(0) => Ok(body["data"].take()),
+        Some(-404 | 62002) => Err(bad("视频已失效")),
+        code => Err(bad(&format!(
+            "{} ({})",
+            body["message"].as_str().unwrap_or("未知错误"),
+            code.unwrap_or(-1)
+        ))),
     }
 }
 

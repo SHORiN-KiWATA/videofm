@@ -2,43 +2,64 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status, TrackId};
+use ybfm_core::protocol::{
+    Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId,
+};
 use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
 use ybfm_player::{Entry, Event, Player};
-use ybfm_source::{Error, Hit, MAX_PAGE, Sources, Stream};
+use ybfm_source::{Error, MAX_PAGE, Poll, Sources, Stream, Ticket};
 
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
+use crate::login::{Attempt, Update};
+use crate::store::Account;
 
 const FRAME: Duration = Duration::from_millis(33);
 const TICK: Duration = Duration::from_secs(1);
 /// 直链会过期，预先取得的超过这个时间就重新取。
 const STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
-/// 连续这么多首放不出来就停下。
-// 搜索结果里常有已失效的视频，少了会误停
+/// 连续这么多首放不出来就停下。搜索结果里常有已失效的视频，少了会误停。
 const MAX_FAILURES: u32 = 6;
 const MAX_HISTORY: usize = 50;
 const MAX_TIMER: u32 = 360;
 const MAX_SEARCHES: usize = 10;
+const MAX_PLAYED: usize = 100;
 /// 播过几秒之后，「上一首」先回到开头。
 const RESTART_AFTER: f64 = 4.0;
 
 /// 搜索和取得直链的一方。测试时换成假的。
 pub trait Backend: Send + Sync + 'static {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error>;
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error>;
     fn resolve(&self, track: &Track) -> Result<Stream, Error>;
+    fn set_login(&self, cookie: Option<String>);
+    fn login_start(&self) -> Result<Ticket, Error>;
+    fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error>;
+    fn account(&self, cookie: &str) -> Result<Option<String>, Error>;
 }
 
 impl Backend for Sources {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
         Sources::search(self, source, query, page)
     }
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         Sources::resolve(self, track)
+    }
+    fn set_login(&self, cookie: Option<String>) {
+        Sources::set_login(self, cookie);
+    }
+    fn login_start(&self) -> Result<Ticket, Error> {
+        Sources::login_start(self)
+    }
+    fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error> {
+        Sources::login_poll(self, ticket)
+    }
+    fn account(&self, cookie: &str) -> Result<Option<String>, Error> {
+        Sources::account(self, cookie)
     }
 }
 
@@ -51,12 +72,15 @@ enum Message {
     Player(u64, Event),
     Found {
         search: u64,
-        result: Result<Vec<Hit>, Error>,
+        result: Result<Vec<Track>, Error>,
     },
     Resolved {
         track: Track,
         result: Result<Stream, Error>,
     },
+    Login(Arc<AtomicBool>, Update),
+    /// 启动时核对登录是否还有效。
+    Checked(Result<Option<String>, Error>),
 }
 
 /// 引擎的入口，可以随意复制给各个连接。
@@ -102,7 +126,10 @@ pub struct Engine {
     /// 搜索过的关键词，最近的在前。
     searches: Vec<String>,
     /// 这一轮实际拿去搜索的词。
-    words: String,
+    played: Vec<Track>,
+    disliked: Vec<TrackId>,
+    account: Option<Account>,
+    login: Option<(Login, Attempt)>,
 
     player: Option<Player>,
     player_id: u64,
@@ -152,6 +179,15 @@ impl Engine {
         let searches = store.load_searches()?;
         let (outbox, inbox) = channel();
         let handle = Handle(outbox.clone());
+        let (played, disliked) = (store.load_played()?, store.load_disliked()?);
+        let account = store.load_account()?;
+        if let Some(Account { cookie, .. }) = account.clone() {
+            backend.set_login(Some(cookie.clone()));
+            let (backend, outbox) = (backend.clone(), outbox.clone());
+            thread::spawn(move || {
+                let _ = outbox.send(Message::Checked(backend.account(&cookie)));
+            });
+        }
         let engine = Self {
             backend,
             store,
@@ -161,7 +197,10 @@ impl Engine {
             settings,
             favorites,
             searches,
-            words: String::new(),
+            played,
+            disliked,
+            account,
+            login: None,
             player: None,
             player_id: 0,
             entry: None,
@@ -265,6 +304,12 @@ impl Engine {
             Message::Found { search, result } if search == self.search => self.found(result),
             Message::Found { .. } => {}
             Message::Resolved { track, result } => self.resolved(track, result),
+            Message::Login(stop, update) => {
+                if self.login.as_ref().is_some_and(|(_, a)| a.owns(&stop)) {
+                    self.login_update(update);
+                }
+            }
+            Message::Checked(result) => self.checked(result),
         }
     }
 
@@ -288,6 +333,15 @@ impl Engine {
             }
             Request::Prev => self.previous(),
             Request::Seek { seconds } => self.seek(seconds)?,
+            Request::PlayHistory { track } => self.play_history(&track)?,
+            Request::ClearHistory => self.save_played(Vec::new())?,
+            Request::SetDisliked { track, on } => self.set_disliked(track, on)?,
+            Request::Login => self.start_login(),
+            Request::CancelLogin => self.login = None,
+            Request::Logout => {
+                self.login = None;
+                self.set_account(None)?;
+            }
             Request::ToggleFavorite => self.toggle_favorite()?,
             Request::RemoveFavorites { tracks } => {
                 self.change_favorites(|f| {
@@ -354,7 +408,6 @@ impl Engine {
         } else {
             self.page
         };
-        self.words.clone_from(&words);
         self.search += 1;
         self.found_any = false;
         let sources = self.enabled_sources();
@@ -383,12 +436,14 @@ impl Engine {
         .collect()
     }
 
-    fn found(&mut self, result: Result<Vec<Hit>, Error>) {
+    fn found(&mut self, result: Result<Vec<Track>, Error>) {
         self.searching -= 1;
         match result {
             Ok(list) => {
                 self.found_any |= !list.is_empty();
-                self.pool.add(&self.words, list);
+                self.pool.add(list);
+                let disliked = &self.disliked;
+                self.pool.retain(|t| !disliked.contains(&TrackId::from(t)));
             }
             Err(e) => self.error = Some(e.0),
         }
@@ -687,6 +742,7 @@ impl Engine {
                 self.playback = Playback::Playing;
                 self.failures = 0;
                 self.error = None;
+                self.note_played();
                 self.prepare_next();
             }
             Event::Finished(entry) if self.entry == Some(entry) => {
@@ -832,6 +888,146 @@ impl Engine {
         }
     }
 
+    // ---- 播放历史和不感兴趣 ----
+
+    /// 真正出声之后才记入历史。重复播放的只留最近一次。
+    fn note_played(&mut self) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        if self.played.last().is_some_and(|t| t.same(&track)) {
+            return;
+        }
+        let mut played = self.played.clone();
+        played.retain(|t| !t.same(&track));
+        played.push(track);
+        played.drain(..played.len().saturating_sub(MAX_PLAYED));
+        // 历史没存上不影响播放
+        if let Err(e) = self.save_played(played) {
+            eprintln!("{e}");
+        }
+    }
+
+    fn save_played(&mut self, played: Vec<Track>) -> Result<(), String> {
+        (self.store.save_played(&played)).map_err(|e| format!("播放历史保存失败：{e}"))?;
+        self.played = played;
+        Ok(())
+    }
+
+    /// 放完这一首后，继续原来的随机 FM 或收藏。
+    fn play_history(&mut self, id: &TrackId) -> Result<(), String> {
+        let track = self.played.iter().find(|t| TrackId::from(*t) == *id);
+        let track = track.cloned().ok_or("未找到该歌曲")?;
+        self.failures = 0;
+        self.start(track, true);
+        Ok(())
+    }
+
+    fn set_disliked(&mut self, id: TrackId, on: bool) -> Result<(), String> {
+        let mut disliked = self.disliked.clone();
+        disliked.retain(|d| *d != id);
+        if on {
+            disliked.push(id.clone());
+        }
+        (self.store.save_disliked(&disliked)).map_err(|e| format!("保存失败：{e}"))?;
+        self.disliked = disliked;
+        if !on {
+            return Ok(());
+        }
+        let wanted = |t: &Track| TrackId::from(t) != id;
+        self.pool.retain(wanted);
+        self.upcoming = self.upcoming.take().filter(wanted);
+        self.history.retain(wanted);
+        let current = self.track.as_ref().is_some_and(|t| !wanted(t));
+        // 移出收藏之后就不知道下一首是谁了，所以先找好
+        let next = match &self.mode {
+            Mode::Favorites { group } if current => self.next_favorite(group.as_deref()),
+            _ => None,
+        };
+        self.change_favorites(|f| f.retain(|f| wanted(&f.track)))?;
+        if current {
+            self.failures = 0;
+            match next.filter(wanted) {
+                Some(track) => self.start(track, true),
+                None if matches!(self.mode, Mode::Favorites { .. }) => self.finish(),
+                None => self.advance(false),
+            }
+        }
+        Ok(())
+    }
+
+    // ---- 登录 ----
+
+    fn start_login(&mut self) {
+        let outbox = self.outbox.clone();
+        let attempt = Attempt::start(self.backend.clone(), move |stop, update| {
+            let _ = outbox.send(Message::Login(stop.clone(), update));
+        });
+        let login = Login {
+            url: String::new(),
+            phase: LoginPhase::Preparing,
+        };
+        self.login = Some((login, attempt));
+    }
+
+    fn login_update(&mut self, update: Update) {
+        let phase = match update {
+            Update::Phase(phase) => phase,
+            Update::Code(url) => {
+                if let Some((login, _)) = &mut self.login {
+                    login.url = url;
+                }
+                LoginPhase::Waiting
+            }
+            Update::Done(account) => match self.set_account(Some(account)) {
+                Ok(()) => LoginPhase::Done,
+                Err(e) => LoginPhase::Failed(e),
+            },
+        };
+        if let Some((login, _)) = &mut self.login {
+            login.phase = phase;
+        }
+        self.dirty = true;
+    }
+
+    /// 换账号后搜索结果会不同，还没放的重新搜。
+    fn set_account(&mut self, account: Option<Account>) -> Result<(), String> {
+        (self.store.save_account(account.as_ref()))
+            .map_err(|e| format!("登录信息保存失败：{e}"))?;
+        self.backend
+            .set_login(account.as_ref().map(|a| a.cookie.clone()));
+        self.account = account;
+        if matches!(self.mode, Mode::Fm { .. }) {
+            self.pool.discard();
+            self.upcoming = None;
+            self.page = 0;
+            self.search += 1;
+            self.searching = 0;
+            if self.want_next {
+                self.start_search();
+            } else if self.playback == Playback::Playing {
+                self.prepare_next();
+            }
+        }
+        Ok(())
+    }
+
+    fn checked(&mut self, result: Result<Option<String>, Error>) {
+        match (result, &mut self.account) {
+            (Ok(Some(name)), Some(account)) => account.name = name,
+            (Ok(None), Some(_)) => {
+                let saved = self.set_account(None);
+                self.error = Some(match saved {
+                    Ok(()) => "Bilibili 登录已过期，请重新登录".into(),
+                    Err(e) => e,
+                });
+            }
+            // 网络不通时先当作有效
+            _ => {}
+        }
+        self.dirty = true;
+    }
+
     // ---- 收藏和设置 ----
 
     fn toggle_favorite(&mut self) -> Result<(), String> {
@@ -926,7 +1122,8 @@ impl Engine {
         let known = self
             .track
             .iter()
-            .chain(self.favorites.iter().map(|f| &f.track));
+            .chain(self.favorites.iter().map(|f| &f.track))
+            .chain(&self.played);
         match known.into_iter().find(|t| TrackId::from(*t) == id).cloned() {
             Some(track) => {
                 self.asked.push((id, reply));
@@ -954,6 +1151,12 @@ impl Engine {
             duration: self.duration,
             favorites: self.favorites.clone(),
             searches: self.searches.clone(),
+            played: self.played.clone(),
+            disliked: (self.played.iter().map(TrackId::from))
+                .filter(|id| self.disliked.contains(id))
+                .collect(),
+            account: self.account.as_ref().map(|a| a.name.clone()),
+            login: self.login.as_ref().map(|(login, _)| login.clone()),
             settings: self.settings.clone(),
             timer: self.timer.map(|(end, total)| {
                 let left = end.saturating_duration_since(Instant::now());

@@ -4,6 +4,7 @@ Bilibili 和 YouTube 随机音乐播放器。没有播放列表，输入一个�
 
 - 安装：`./install.sh`，需要 Rust 和 mpv；听 YouTube 还需要 yt-dlp
 - 打开界面：`ybfm gui`；命令行用法：`ybfm help`；给 AI Agent 的说明：`ybfm guide`
+- 登录 Bilibili（可选）：在引导页或设置中扫码，或执行 `ybfm login`
 - 关掉窗口后继续播放，`ybfm quit` 才会停止
 
 ## 结构
@@ -13,7 +14,7 @@ Bilibili 和 YouTube 随机音乐播放器。没有播放列表，输入一个�
 | `crates/ybfm-core` | 数据类型和通信协议 |
 | `crates/ybfm-source` | Bilibili、YouTube 搜索和取音频地址 |
 | `crates/ybfm-player` | 控制 mpv，取实时频谱 |
-| `crates/ybfm-daemon` | 播放规则、收藏、定时 |
+| `crates/ybfm-daemon` | 播放规则、收藏、历史、登录、定时 |
 | `crates/ybfm-ipc` | 前端和后台的本机连接 |
 | `crates/ybfm-gui` | CPUI 界面 |
 | `crates/ybfm` | 命令行和后台进程 |

@@ -30,6 +30,21 @@ pub enum Request {
     Seek {
         seconds: f64,
     },
+    /// 播放历史里的一首。
+    PlayHistory {
+        track: TrackId,
+    },
+    ClearHistory,
+    /// 标记或取消「不感兴趣」，标记的是当前歌曲时换下一首。
+    SetDisliked {
+        track: TrackId,
+        on: bool,
+    },
+    /// 开始扫码登录 Bilibili，进度见 [`Status::login`]。
+    Login,
+    /// 结束登录流程，不影响已经登录的账号。
+    CancelLogin,
+    Logout,
     /// 收藏或取消收藏当前歌曲。
     ToggleFavorite,
     RemoveFavorites {
@@ -108,6 +123,27 @@ pub enum Mode {
     Favorites { group: Option<String> },
 }
 
+/// 正在进行的扫码登录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    /// 二维码的内容，取到之前为空。
+    pub url: String,
+    pub phase: LoginPhase,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoginPhase {
+    Preparing,
+    /// 等待扫码。
+    Waiting,
+    /// 已扫码，等待在手机上确认。
+    Scanned,
+    Expired,
+    Done,
+    Failed(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub playback: Playback,
@@ -121,6 +157,17 @@ pub struct Status {
     /// 搜索过的关键词，最近的在前。
     #[serde(default)]
     pub searches: Vec<String>,
+    /// 播放过的歌，按播放先后排列，最近的在最后。
+    #[serde(default)]
+    pub played: Vec<Track>,
+    /// `played` 里标记为不感兴趣的。
+    #[serde(default)]
+    pub disliked: Vec<TrackId>,
+    /// 已登录的 Bilibili 账号名。
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub login: Option<Login>,
     pub settings: Settings,
     /// 定时暂停剩余和总共的秒数。
     pub timer: Option<(u32, u32)>,

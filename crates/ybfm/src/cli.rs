@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use qrcode::QrCode;
+use qrcode::render::unicode::Dense1x2;
 use serde_json::json;
-use ybfm_core::protocol::{Mode, Playback, Request, Response, Status, TrackId};
+use ybfm_core::protocol::{LoginPhase, Mode, Playback, Request, Response, Status, TrackId};
 use ybfm_core::{EndBehavior, FavMode, Settings, format_time};
 use ybfm_ipc::Connection;
 
@@ -30,8 +32,12 @@ ybfm：Bilibili 和 YouTube 随机音乐播放器
   info             查看当前视频的信息和简介
   fav              收藏或取消收藏当前歌曲
   favs [play|remove|rename]
+  dislike          不感兴趣：换下一首，以后不再播放
+  played [play <编号>|clear]
+                   查看播放历史、从历史播放或清空
   history [clear]  查看或清空搜索历史
   set [名称 值]    查看或修改设置
+  login / logout   扫码登录或退出 Bilibili 账号
   quit             停止播放并退出后台
   guide            查看供 AI Agent 使用的完整说明
 ";
@@ -50,6 +56,16 @@ impl From<io::Error> for Failure {
 }
 
 type Outcome<T = ()> = Result<T, Failure>;
+
+fn qr(text: &str) -> Outcome<String> {
+    let code = QrCode::new(text).map_err(|e| Failure::Failed(e.to_string()))?;
+    let mut image = code.render::<Dense1x2>();
+    // 多数终端是深色背景，反过来画才扫得出来
+    let image = image
+        .dark_color(Dense1x2::Light)
+        .light_color(Dense1x2::Dark);
+    Ok(image.build())
+}
 
 fn usage<T>(message: impl Into<String>) -> Outcome<T> {
     Err(Failure::Usage(message.into()))
@@ -113,6 +129,15 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("info", []) => cli.info(),
         ("fav", []) => cli.act(Request::ToggleFavorite),
         ("favs", rest) => cli.favorites(rest),
+        ("dislike", []) => cli.dislike(),
+        ("played", []) => cli.played(),
+        ("played", ["clear"]) => cli.act(Request::ClearHistory),
+        ("played", ["play", number]) => cli.play_history(number),
+        ("login", []) => cli.login(),
+        ("logout", []) => {
+            cli.ask(&mut service::connect(&cli.paths)?, &Request::Logout)?;
+            print(if json { "{}\n" } else { "已退出登录\n" })
+        }
         ("history", []) => cli.history(),
         ("history", ["clear"]) => cli.act(Request::ForgetSearches { query: None }),
         ("set", rest) => cli.set(rest),
@@ -222,6 +247,80 @@ impl Cli {
         };
         let status = self.ask(&mut connection, &Request::Seek { seconds })?;
         self.show(&status)
+    }
+
+    fn dislike(&self) -> Outcome {
+        let mut connection = service::connect(&self.paths)?;
+        let Some(track) = self.ask(&mut connection, &Request::Status)?.track else {
+            return Err(Failure::Failed("当前没有播放歌曲".into()));
+        };
+        let track = TrackId::from(&track);
+        self.play(Request::SetDisliked { track, on: true })
+    }
+
+    fn played(&self) -> Outcome {
+        let mut connection = service::connect(&self.paths)?;
+        let status = self.ask(&mut connection, &Request::Status)?;
+        if self.json {
+            return self.print_json(&status.played);
+        }
+        if status.played.is_empty() {
+            return print("暂无播放历史\n");
+        }
+        let mut text = String::new();
+        for (i, track) in status.played.iter().enumerate() {
+            let mark = match status.disliked.contains(&track.into()) {
+                true => "（不感兴趣）",
+                false => "",
+            };
+            let (title, artist) = (&track.title, &track.artist);
+            text += &format!("{:>3}  {title}  {artist}{mark}\n", i + 1);
+        }
+        print(&text)
+    }
+
+    fn play_history(&self, number: &str) -> Outcome {
+        let played = (self.ask(&mut service::connect(&self.paths)?, &Request::Status)?).played;
+        let index = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+        let Some(track) = index.and_then(|i| played.get(i)) else {
+            return usage("编号无效，请执行 ybfm played 查看");
+        };
+        self.play(Request::PlayHistory {
+            track: track.into(),
+        })
+    }
+
+    /// 在终端里显示二维码，等到登录成功。
+    fn login(&self) -> Outcome {
+        let mut connection = service::connect(&self.paths)?;
+        let mut status = self.ask(&mut connection, &Request::Login)?;
+        let mut shown = LoginPhase::Preparing;
+        let result = loop {
+            let Some(login) = status.login.take() else {
+                break Err("登录已取消".to_owned());
+            };
+            if login.phase != shown {
+                match &login.phase {
+                    LoginPhase::Waiting if shown == LoginPhase::Preparing => {
+                        eprintln!("{}\n请使用 Bilibili 手机客户端扫码", qr(&login.url)?);
+                    }
+                    LoginPhase::Scanned => eprintln!("扫码成功，请在手机上确认登录"),
+                    LoginPhase::Expired => break Err("二维码已过期，请重新执行 ybfm login".into()),
+                    LoginPhase::Failed(reason) => break Err(reason.clone()),
+                    LoginPhase::Done => break Ok(status.account.unwrap_or_default()),
+                    _ => {}
+                }
+                shown = login.phase;
+            }
+            thread::sleep(Duration::from_millis(300));
+            status = self.ask(&mut connection, &Request::Status)?;
+        };
+        self.ask(&mut connection, &Request::CancelLogin)?;
+        match result {
+            Ok(name) if self.json => self.print_json(&name),
+            Ok(name) => print(&format!("已登录：{name}\n")),
+            Err(e) => Err(Failure::Failed(e)),
+        }
     }
 
     fn history(&self) -> Outcome {

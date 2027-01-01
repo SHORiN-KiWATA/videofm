@@ -264,6 +264,16 @@ impl Gui {
                 if activated(ui, &heart) && has_track {
                     self.send(Request::ToggleFavorite);
                 }
+                let glyph = Glyph::Icon(IconName::ThumbsDown);
+                let mut dislike = IconButton::new(&look, glyph, "不感兴趣");
+                dislike.enabled = has_track;
+                let dislike = dislike.show(ui, &look);
+                if activated(ui, &dislike)
+                    && let Some(track) = &self.status().track
+                {
+                    let track = track.into();
+                    self.send(Request::SetDisliked { track, on: true });
+                }
                 let mut info = IconButton::new(&look, Glyph::Icon(IconName::Info), "视频信息");
                 info.enabled = has_track;
                 let info = info.show(ui, &look);
@@ -271,6 +281,11 @@ impl Gui {
                     && let Some(track) = self.status().track.clone()
                 {
                     self.show_info(track);
+                }
+                let history = IconButton::new(&look, Glyph::Icon(IconName::History), "播放历史");
+                let history = history.show(ui, &look);
+                if activated(ui, &history) {
+                    self.open(Panel::History);
                 }
                 let search = IconButton::new(&look, Glyph::Icon(IconName::Search), "搜索");
                 let search = search.show(ui, &look);

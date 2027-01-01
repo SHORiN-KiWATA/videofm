@@ -9,7 +9,9 @@ use std::{env, fs, io, process, thread};
 
 use cpui::Key;
 use cpui_test::{Harness, Role, Setup};
-use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status};
+use ybfm_core::protocol::{
+    Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status,
+};
 use ybfm_core::{Appearance, Favorite, Settings, Source, Track};
 use ybfm_gui::{Gui, HEIGHT, WIDTH};
 use ybfm_ipc::Connection;
@@ -74,6 +76,7 @@ fn status() -> Status {
             track,
         })
         .into();
+    let favorites_order: Vec<Track> = favorites.iter().rev().map(|f| f.track.clone()).collect();
     Status {
         playback: Playback::Playing,
         mode: Mode::Fm {
@@ -85,6 +88,10 @@ fn status() -> Status {
         favorite: true,
         favorites,
         searches: vec!["日文 原版 起风了".into(), "周杰伦".into(), "lofi".into()],
+        played: favorites_order.clone(),
+        disliked: vec![(&favorites_order[1]).into()],
+        account: None,
+        login: None,
         settings: Settings {
             onboarded: true,
             ..Settings::default()
@@ -185,6 +192,18 @@ impl Test {
             .iter()
             .map(|r| serde_json::to_string(r).unwrap())
             .collect()
+    }
+
+    fn login(&mut self, phase: Option<LoginPhase>, account: Option<&str>) {
+        {
+            let status = &mut self.fake.lock().unwrap().status;
+            status.account = account.map(Into::into);
+            status.login = phase.map(|phase| Login {
+                url: "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key=ed42864bb601c9dc6a0c429595dad522&from=".into(),
+                phase,
+            });
+        }
+        self.run(300);
     }
 
     #[track_caller]
@@ -400,6 +419,62 @@ fn settings() {
 }
 
 #[test]
+fn logging_in_from_settings() {
+    let mut t = Test::new("login", status());
+    open_menu(&mut t, "设置");
+    t.click("登录");
+    t.sent(&["\"login\""]);
+    t.login(Some(LoginPhase::Expired), None);
+    t.shot("login-expired");
+    t.click("刷新二维码");
+    t.sent(&["\"login\""]);
+    t.click("关闭");
+    t.sent(&["cancel_login"]);
+
+    t.login(None, Some("小明"));
+    t.shot("settings-account");
+    t.ui.hover(Role::Button, "已登录");
+    t.run(200);
+    t.shot("settings-switch");
+    // 上一次登录成功的状态还在时，不能一打开就关掉
+    t.login(Some(LoginPhase::Done), Some("小明"));
+    t.click("切换登录");
+    t.sent(&["\"login\""]);
+    assert!(t.has("登录 Bilibili"));
+    t.click("退出登录");
+    let sent = t.requests().join(" ");
+    assert!(
+        sent.contains("logout") && sent.contains("cancel_login"),
+        "{sent}"
+    );
+}
+
+#[test]
+fn history() {
+    let mut t = Test::new("history", status());
+    t.click("不感兴趣");
+    t.sent(&["set_disliked", "b2", "\"on\":true"]);
+    t.click("播放历史");
+    t.shot("history");
+    let top = |t: &Test, name| t.ui.get(Role::Label, name).rect().y;
+    let first = top(&t, "Lofi Hip Hop · Late Night Rain");
+    assert!(first < top(&t, "红莲华 (THE FIRST TAKE)"), "先播放的在上面");
+    let song = t.ui.get(Role::Label, "Lemon").rect();
+    t.ui.move_to((song.x + 20.0, song.y + 10.0));
+    t.run(200);
+    t.shot("history-hover");
+    t.click("取消不感兴趣");
+    t.sent(&["set_disliked", "b4", "\"on\":false"]);
+    assert!(t.has("播放历史"));
+    t.ui.click_at((song.x + 20.0, song.y + 10.0));
+    t.run(300);
+    t.sent(&["play_history", "b4"]);
+    t.click("播放历史");
+    t.click("清空");
+    t.sent(&["clear_history"]);
+}
+
+#[test]
 fn timer() {
     let mut t = Test::new("timer", status());
     open_menu(&mut t, "定时暂停");
@@ -426,7 +501,21 @@ fn first_use() {
     t.ui.key(Key::Escape);
     t.run(200);
     assert!(t.has("选择音源"), "还没选完不能跳过");
-    t.click("开始使用");
+    t.click("下一步");
+    t.shot("onboarding-login");
+    assert!(t.ui.find(Role::Button, "跳过").is_some());
+    t.click("登录");
+    t.sent(&["\"login\""]);
+    t.login(Some(LoginPhase::Waiting), None);
+    t.shot("login");
+    t.login(Some(LoginPhase::Scanned), None);
+    t.shot("login-scanned");
+    t.login(Some(LoginPhase::Done), Some("小明"));
+    t.sent(&["cancel_login"]);
+    t.login(None, Some("小明"));
+    assert!(t.ui.find(Role::Button, "跳过").is_none());
+    t.shot("onboarding-done");
+    t.click("下一步");
     t.sent(&["\"onboarded\":true"]);
     assert!(t.has("搜索历史"));
 }

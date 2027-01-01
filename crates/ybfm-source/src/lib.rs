@@ -3,24 +3,14 @@
 mod bilibili;
 mod youtube;
 
+pub use bilibili::{Poll, Ticket};
+
 use std::fmt;
 
 use ybfm_core::{Source, Track};
 
 /// 每个关键词最多翻到第几页。越往后越不相关。
 pub const MAX_PAGE: u32 = 5;
-
-/// 搜到的一首歌，按网站给出的相关度排列。
-#[derive(Debug, Clone)]
-pub struct Hit {
-    pub track: Track,
-    /// 播放量，不知道时为 0。
-    pub plays: u64,
-    /// 标签和简介，用来判断是否与关键词相关。
-    pub about: String,
-    /// 网站归为教学或乐评，不是音乐本身。
-    pub talk: bool,
-}
 
 #[derive(Debug, Clone)]
 pub struct Stream {
@@ -47,12 +37,30 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// 搜索第 `page` 页（从 1 开始）。页数超出时返回空列表。
-    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
+    /// 搜索第 `page` 页（从 1 开始），顺序和网站给出的一致。页数超出时返回空列表。
+    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
         match source {
             Source::Bilibili => self.bilibili.search(query, page),
             Source::Youtube => youtube::search(query, page),
         }
+    }
+
+    /// 之后用这个账号访问 Bilibili，`None` 为不登录。
+    pub fn set_login(&self, cookie: Option<String>) {
+        self.bilibili.set_login(cookie);
+    }
+
+    pub fn login_start(&self) -> Result<Ticket, Error> {
+        self.bilibili.login_start()
+    }
+
+    pub fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error> {
+        self.bilibili.login_poll(ticket)
+    }
+
+    /// 查询登录信息对应的账号名，已失效时返回 `None`。
+    pub fn account(&self, cookie: &str) -> Result<Option<String>, Error> {
+        self.bilibili.account(cookie)
     }
 
     pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {

@@ -1,6 +1,6 @@
 # ybfm 使用说明（给 AI Agent）
 
-ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列表：指定一个关键词后，会从最相关的结果里持续随机播放。第一次执行命令时后台自动启动，命令结束后继续播放。
+ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列表：指定一个关键词后，会从网站返回的结果里持续随机播放，越靠前的越先播放。结果不够准时，多加几个关键词，例如 `ybfm fm 陈奕迅 十年 现场`。第一次执行命令时后台自动启动，命令结束后继续播放。
 
 ## 常用
 
@@ -13,6 +13,8 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
     ybfm seek 90          跳到第 90 秒，也可以写 1:30、+15、-15
     ybfm timer 30         30 分钟后暂停，0 为取消
     ybfm info             当前视频的音质、链接和简介
+    ybfm dislike          不感兴趣：换下一首，以后搜到也不再播放
+    ybfm played           播放历史，按播放先后排列；played play 3 播放第 3 首，played clear 清空
     ybfm history          查看搜索过的关键词，history clear 清空
     ybfm gui              打开界面（会一直占用终端，直到关窗）
     ybfm quit             停止播放并退出后台
@@ -35,6 +37,13 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
     ybfm set source bilibili       音源：bilibili、youtube 或 both
     ybfm set end pause             单曲播完后：loop 继续播放，pause 暂停
     ybfm set favs sequential       收藏播放：loop 循环，sequential 顺序
+
+## 登录
+
+    ybfm login            在终端显示二维码，用 Bilibili 手机客户端扫码登录（需要用户本人操作）
+    ybfm logout           退出登录
+
+登录是可选的，登录后 Bilibili 的搜索和音质以该账号为准。登录信息只保存在本机的 `~/.local/share/ybfm/bilibili.json`，等同于密码，不要读取或外传。YouTube 暂不支持登录。
 
 ## 约定
 

@@ -1,15 +1,15 @@
 //! 用假的音源和真实的 mpv 测试引擎，声音输出到空设备。
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ybfm_core::protocol::{Mode, Playback, Push, Request, Response, Status, TrackId};
+use ybfm_core::protocol::{LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId};
 use ybfm_core::{EndBehavior, FavMode, Source, Track};
 use ybfm_daemon::{Backend, Engine, Handle, Store};
-use ybfm_source::{Error, Hit, Stream};
+use ybfm_source::{Error, Poll, Stream, Ticket};
 
 /// 生成一段 440 Hz 的 WAV，返回路径。
 fn tone(millis: u32) -> String {
@@ -43,10 +43,12 @@ fn tone(millis: u32) -> String {
 #[derive(Default)]
 struct Fake {
     searches: AtomicU32,
+    polls: AtomicU32,
+    login: Mutex<Option<String>>,
 }
 
 impl Backend for Fake {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
         self.searches.fetch_add(1, Ordering::Relaxed);
         match query {
             "断网" => return Err(Error("连不上".into())),
@@ -62,14 +64,26 @@ impl Backend for Fake {
             url: String::new(),
             cover_url: String::new(),
         };
-        Ok((0..6)
-            .map(|i| Hit {
-                track: track(i),
-                plays: 0,
-                about: String::new(),
-                talk: false,
-            })
-            .collect())
+        Ok((0..6).map(track).collect())
+    }
+
+    fn set_login(&self, cookie: Option<String>) {
+        *self.login.lock().unwrap() = cookie;
+    }
+
+    fn login_start(&self) -> Result<Ticket, Error> {
+        Ok(Ticket::new("https://qr".into(), "key".into()))
+    }
+
+    fn login_poll(&self, _: &Ticket) -> Result<Poll, Error> {
+        Ok(match self.polls.fetch_add(1, Ordering::Relaxed) {
+            0 => Poll::Scanned,
+            _ => Poll::Done("SESSDATA=good".into()),
+        })
+    }
+
+    fn account(&self, cookie: &str) -> Result<Option<String>, Error> {
+        Ok((cookie == "SESSDATA=good").then(|| "小明".into()))
     }
 
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
@@ -375,4 +389,112 @@ fn details_are_available() {
         ),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn disliked_tracks_never_come_back() {
+    let mut rig = Rig::new("dislike");
+    rig.fm("长");
+    let bad = TrackId::from(&rig.playing());
+    rig.ask(Request::SetDisliked {
+        track: bad.clone(),
+        on: true,
+    });
+    let next = rig.until("换歌", |s| {
+        s.playback == Playback::Playing && s.track.as_ref().is_some_and(|t| bad != t.into())
+    });
+    assert_eq!(next.disliked, std::slice::from_ref(&bad));
+    // 重启后再搜同样的词，把两个网站的第一页都放一遍
+    rig.close();
+    let rig = Rig::open(rig.dir.clone());
+    rig.fm("长");
+    for _ in 0..11 {
+        assert_ne!(TrackId::from(&rig.playing()), bad);
+        rig.ask(Request::Next);
+    }
+    let status = rig.ask(Request::SetDisliked {
+        track: bad,
+        on: false,
+    });
+    assert!(status.disliked.is_empty());
+}
+
+#[test]
+fn disliking_a_favorite_removes_it() {
+    let rig = Rig::new("dislike-fav");
+    rig.fm("长");
+    let track = rig.playing();
+    rig.ask(Request::ToggleFavorite);
+    rig.ask(Request::PlayFavorites {
+        group: None,
+        track: None,
+    });
+    rig.playing();
+    let status = rig.ask(Request::SetDisliked {
+        track: TrackId::from(&track),
+        on: true,
+    });
+    assert!(status.favorites.is_empty());
+    assert_eq!(status.playback, Playback::Paused, "没有别的收藏了");
+}
+
+#[test]
+fn history_is_in_order_and_kept() {
+    let mut rig = Rig::new("history");
+    rig.fm("长");
+    let first = rig.playing();
+    rig.ask(Request::Next);
+    let second = rig.playing();
+    let ids = |s: &Status| s.played.iter().map(TrackId::from).collect::<Vec<_>>();
+    let (a, b) = (TrackId::from(&first), TrackId::from(&second));
+    rig.until("记录", |s| ids(s) == [a.clone(), b.clone()]);
+    rig.close();
+    let rig = Rig::open(rig.dir.clone());
+    rig.ask(Request::PlayHistory { track: a.clone() });
+    assert!(rig.playing().same(&first));
+    rig.until("重新排序", |s| ids(s) == [b.clone(), a.clone()]);
+    assert!(rig.ask(Request::ClearHistory).played.is_empty());
+    assert!(matches!(
+        rig.handle.request(Request::PlayHistory { track: a }),
+        Response::Error(_)
+    ));
+}
+
+#[test]
+fn logs_in_by_scanning() {
+    let mut rig = Rig::new("login");
+    rig.ask(Request::Login);
+    let phase = |s: &Status| s.login.as_ref().map(|l| l.phase.clone());
+    let status = rig.until("二维码", |s| phase(s) == Some(LoginPhase::Waiting));
+    assert_eq!(status.login.unwrap().url, "https://qr");
+    rig.until("扫码", |s| phase(s) == Some(LoginPhase::Scanned));
+    let status = rig.until("登录", |s| phase(s) == Some(LoginPhase::Done));
+    assert_eq!(status.account.as_deref(), Some("小明"));
+    assert!(!serde_json::to_string(&status).unwrap().contains("SESSDATA"));
+    assert_eq!(rig.ask(Request::CancelLogin).login, None);
+    rig.close();
+
+    let file = rig.dir.join("bilibili.json");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&file.metadata().unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+    let again = Rig::open(rig.dir.clone());
+    assert!(again.ask(Request::Status).account.is_some());
+    assert!(again.backend.login.lock().unwrap().is_some());
+    assert_eq!(again.ask(Request::Logout).account, None);
+    assert!(again.backend.login.lock().unwrap().is_none());
+    assert!(!file.exists());
+}
+
+#[test]
+fn notices_an_expired_login() {
+    let dir = std::env::temp_dir().join(format!("ybfm-test-expired-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("bilibili.json"),
+        r#"{"name":"小明","cookie":"SESSDATA=old"}"#,
+    )
+    .unwrap();
+    let rig = Rig::open(dir);
+    let status = rig.until("过期", |s| s.account.is_none());
+    assert!(status.error.unwrap().contains("过期"));
 }

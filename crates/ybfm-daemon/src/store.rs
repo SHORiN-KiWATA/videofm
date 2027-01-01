@@ -1,16 +1,27 @@
-//! 收藏、设置和搜索历史的存取。
+//! 收藏、设置、历史和登录信息的存取。
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde::{Serialize, de::DeserializeOwned};
-use ybfm_core::{Favorite, Settings};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use ybfm_core::protocol::TrackId;
+use ybfm_core::{Favorite, Settings, Track};
+
+/// Bilibili 的登录信息。`cookie` 等同于密码，不能出现在日志和状态里。
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub cookie: String,
+}
 
 pub struct Store {
     settings: PathBuf,
     favorites: PathBuf,
     searches: PathBuf,
+    played: PathBuf,
+    disliked: PathBuf,
+    account: PathBuf,
 }
 
 impl Store {
@@ -19,6 +30,9 @@ impl Store {
             settings: config_dir.join("settings.json"),
             favorites: data_dir.join("favorites.json"),
             searches: data_dir.join("searches.json"),
+            played: data_dir.join("played.json"),
+            disliked: data_dir.join("disliked.json"),
+            account: data_dir.join("bilibili.json"),
         }
     }
 
@@ -33,6 +47,36 @@ impl Store {
 
     pub fn save_searches(&self, searches: &[String]) -> io::Result<()> {
         write(&self.searches, searches)
+    }
+
+    pub fn load_played(&self) -> io::Result<Vec<Track>> {
+        Ok(read(&self.played)?.unwrap_or_default())
+    }
+
+    pub fn save_played(&self, played: &[Track]) -> io::Result<()> {
+        write(&self.played, played)
+    }
+
+    pub fn load_disliked(&self) -> io::Result<Vec<TrackId>> {
+        Ok(read(&self.disliked)?.unwrap_or_default())
+    }
+
+    pub fn save_disliked(&self, disliked: &[TrackId]) -> io::Result<()> {
+        write(&self.disliked, disliked)
+    }
+
+    pub fn load_account(&self) -> io::Result<Option<Account>> {
+        read(&self.account)
+    }
+
+    pub fn save_account(&self, account: Option<&Account>) -> io::Result<()> {
+        match account {
+            Some(account) => write_with(&self.account, account, true),
+            None => match fs::remove_file(&self.account) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            },
+        }
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
@@ -71,13 +115,26 @@ fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     }
 }
 
-/// 先写临时文件再改名，中途断电也不会丢掉旧内容。
 fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    write_with(path, value, false)
+}
+
+/// 先写临时文件再改名，中途断电也不会丢掉旧内容。`private` 表示只让本用户读写。
+fn write_with<T: Serialize + ?Sized>(path: &Path, value: &T, private: bool) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
     let temp = path.with_extension("tmp");
-    let mut file = fs::File::create(&temp)?;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut file = options.open(&temp)?;
     file.write_all(&serde_json::to_vec_pretty(value)?)?;
     file.sync_all()?;
     fs::rename(temp, path)

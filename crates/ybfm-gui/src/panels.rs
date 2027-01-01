@@ -9,7 +9,7 @@ use cpui::{
 use ybfm_core::protocol::{Mode, Request, TrackId};
 use ybfm_core::{Appearance, EndBehavior, FavMode, FavScope, Favorite, Source, Track, format_time};
 
-use crate::covers::Size;
+use crate::covers::{Cover, Size};
 use crate::draw::{self, Glyph};
 use crate::look::{Look, WHITE};
 use crate::{Gui, IconButton, MAX_CONTENT, Panel, activated, notify, system};
@@ -23,7 +23,9 @@ impl Gui {
     pub(crate) fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
         let title = match panel {
             Panel::Onboarding => return self.onboarding(ui),
+            Panel::Login => "登录 Bilibili",
             Panel::Search => "搜索",
+            Panel::History => "播放历史",
             Panel::Info => "视频信息",
             Panel::Favorites => "收藏列表",
             Panel::Settings => "设置",
@@ -48,6 +50,8 @@ impl Gui {
         match panel {
             Panel::Onboarding => {}
             Panel::Search => ui.column().fill().px(12).children(|ui| self.search(ui)),
+            Panel::Login => self.login(ui),
+            Panel::History => self.history(ui),
             Panel::Info => self.info(ui),
             Panel::Favorites => self.favorites(ui),
             Panel::Settings => self.settings(ui),
@@ -60,6 +64,11 @@ impl Gui {
 
     fn onboarding(&mut self, ui: &mut Ui<'_>) {
         let look = self.look;
+        let login = self.guide_login;
+        let (title, about) = match login {
+            false => ("选择音源", "可以多选，之后可在设置中更改。"),
+            true => ("登录账号", "可以跳过，之后可在设置中登录。"),
+        };
         ui.column()
             .fill()
             .px(12)
@@ -71,58 +80,99 @@ impl Gui {
                 ui.column().w_fill().items_center().children(|ui| {
                     ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
                     ui.row().mt(18).children(|ui| {
-                        ui.text("选择音源").text_size(22).font_semibold();
+                        ui.text(title).text_size(22).font_semibold();
                     });
-                    let copy = ui.column().w(280).mt(8);
+                    let copy = ui.column().w(320).mt(8);
                     copy.children(|ui| {
-                        let text = ui.text("可以多选，之后可在设置中更改。");
-                        text.muted()
+                        ui.text(about)
+                            .muted()
                             .w_fill()
                             .text_align(Align::Center)
                             .line_height(22);
                     });
                     ui.column().w_fill().mt(28).gap(10).children(|ui| {
-                        self.source_card(ui, Source::Bilibili, "华语、ACG 和翻唱内容较多");
-                        self.source_card(ui, Source::Youtube, "全球音乐内容，需要安装 yt-dlp");
+                        if login {
+                            self.account_card(ui);
+                        } else {
+                            self.source_card(ui, Source::Bilibili, "华语、ACG 和翻唱内容较多");
+                            self.source_card(ui, Source::Youtube, "全球音乐内容，需要安装 yt-dlp");
+                        }
                     });
                 });
-                let settings = &self.status().settings;
+                let status = self.status();
+                let settings = &status.settings;
                 let ready = settings.bilibili || settings.youtube;
-                if ui
-                    .button("开始使用")
-                    .primary()
-                    .large()
-                    .disabled(!ready)
-                    .clicked()
-                {
-                    let first = !self.status().settings.onboarded;
-                    self.change_settings(ui, |s| s.onboarded = true);
-                    self.close();
-                    if first {
-                        self.open(Panel::Search);
-                    }
+                // 目前只有 Bilibili 可以登录
+                let more = !login && settings.bilibili;
+                let label = match login {
+                    true if status.account.is_none() => "跳过",
+                    false if !more => "开始使用",
+                    _ => "下一步",
+                };
+                let next = ui.button(label).large().disabled(!ready);
+                let next = if label == "跳过" {
+                    next
+                } else {
+                    next.primary()
+                };
+                if !next.clicked() {
+                    return;
+                }
+                if more {
+                    self.guide_login = true;
+                    return;
+                }
+                self.guide_login = false;
+                let first = !self.status().settings.onboarded;
+                self.change_settings(ui, |s| s.onboarded = true);
+                self.close();
+                if first {
+                    self.open(Panel::Search);
                 }
             });
+    }
+
+    fn account_card(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let account = self.status().account.clone();
+        let background = match account {
+            Some(_) => look.accent_soft,
+            None => look.fill,
+        };
+        let card = ui.row().w_fill().p(14).gap(12).rounded(14).bg(background);
+        card.children(|ui| {
+            badge(ui, Source::Bilibili);
+            ui.column().w_fill().gap(1).children(|ui| {
+                ui.text(Source::Bilibili.label()).font_semibold();
+                let about = account.as_deref().unwrap_or("使用手机客户端扫码登录");
+                ui.text(about).text_size(12).muted().w_fill().truncate();
+            });
+            if account.is_some() {
+                let canvas = ui.canvas(20, 20).aria_label("已登录");
+                canvas.paint(|p| {
+                    p.icon(
+                        IconName::Check,
+                        Rect::new(0.0, 0.0, 20.0, 20.0),
+                        look.accent,
+                    );
+                });
+            } else if ui.button("登录").clicked() {
+                self.open_login();
+            }
+        });
     }
 
     fn source_card(&mut self, ui: &mut Ui<'_>, source: Source, about: &str) {
         let look = self.look;
         let settings = &self.status().settings;
-        let (mut on, name, color) = match source {
-            Source::Bilibili => (settings.bilibili, "BILI", Color::hex(0xcc3b70)),
-            Source::Youtube => (settings.youtube, "YT", Color::hex(0xd3322b)),
+        let mut on = match source {
+            Source::Bilibili => settings.bilibili,
+            Source::Youtube => settings.youtube,
         };
         let background = if on { look.accent_soft } else { look.fill };
         let card = ui.row().w_fill().p(14).gap(12).rounded(14).bg(background);
         let (_, card) = card.children_with_response(|ui| {
-            ui.row()
-                .size(38, 38)
-                .center()
-                .rounded(10)
-                .bg(color)
-                .children(|ui| {
-                    ui.text(name).text_size(12).font_bold().text_color(WHITE);
-                });
+            badge(ui, source);
             ui.column().w_fill().gap(1).children(|ui| {
                 ui.text(source.label()).font_semibold();
                 ui.text(about).text_size(12).muted();
@@ -169,7 +219,7 @@ impl Gui {
             .icon(IconName::Search)
             .autofocus();
         let input = input
-            .placeholder("歌名、歌手或风格")
+            .placeholder("关键词越多越准确，如：歌手 歌名 现场")
             .aria_label("关键词")
             .w_fill();
         if input.submitted() {
@@ -317,6 +367,83 @@ impl Gui {
                     }
                 });
             });
+    }
+
+    // ---- 播放历史 ----
+
+    fn history(&mut self, ui: &mut Ui<'_>) {
+        let played = self.status().played.clone();
+        if played.is_empty() {
+            ui.column().fill().pb(60).center().children(|ui| {
+                ui.text("暂无播放历史").font_medium();
+            });
+            return;
+        }
+        ui.row()
+            .w_fill()
+            .h(28)
+            .px(12)
+            .mb(6)
+            .justify_between()
+            .children(|ui| {
+                caption(ui, "最近播放的在最下方");
+                if ui.button("清空").ghost().small().clicked() {
+                    self.send(Request::ClearHistory);
+                }
+            });
+        let list = ui.list(played.len()).estimated_row_height(54).fill();
+        let list = list.stick_to_end().row_key(|i| TrackId::from(&played[i]));
+        list.show(|ui, i| self.history_row(ui, &played[i]));
+    }
+
+    fn history_row(&mut self, ui: &mut Ui<'_>, track: &Track) {
+        let look = self.look;
+        let id = TrackId::from(track);
+        let status = self.status();
+        let current = status.track.as_ref().is_some_and(|t| t.same(track));
+        let disliked = status.disliked.contains(&id);
+        let cover = self.covers().get(track, Size::Thumb, false);
+        let hovered = self.hovered_row.as_ref() == Some(&id);
+        let background = match (current, hovered) {
+            (true, _) => look.accent_soft,
+            (_, true) => look.hover,
+            _ => Color::hex(0).alpha(0.0),
+        };
+        let row = ui.row().w_fill().h(52).mb(2).px(10).gap(12).rounded(10);
+        let (_, row) = row.bg(background).children_with_response(|ui| {
+            song_cell(ui, &look, track, cover, disliked);
+            if !hovered {
+                return;
+            }
+            ui.row().gap(2).children(|ui| {
+                let small =
+                    |icon, label| IconButton::new(&look, Glyph::Icon(icon), label).size(28.0, 16.0);
+                let info = small(IconName::Info, "视频信息").show(ui, &look);
+                if activated(ui, &info) {
+                    self.show_info(track.clone());
+                }
+                let (icon, label) = match disliked {
+                    true => (IconName::Undo, "取消不感兴趣"),
+                    false => (IconName::ThumbsDown, "不感兴趣"),
+                };
+                let mark = small(icon, label).show(ui, &look);
+                if activated(ui, &mark) {
+                    let (track, on) = (id.clone(), !disliked);
+                    self.send(Request::SetDisliked { track, on });
+                }
+            });
+        });
+        if row.hovered() != hovered {
+            self.hovered_row = row.hovered().then(|| id.clone());
+            ui.request_repaint();
+        }
+        if row.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if row.clicked() {
+            self.send(Request::PlayHistory { track: id });
+            self.close();
+        }
     }
 
     // ---- 收藏列表 ----
@@ -535,40 +662,7 @@ impl Gui {
                     self.toggle_selected(&id);
                 }
             }
-            let thumb = ui
-                .stack()
-                .size(64, 36)
-                .rounded(6)
-                .overflow_hidden()
-                .bg(look.fill);
-            thumb.children(|ui| {
-                if let Some(cover) = cover {
-                    // 比例不同的铺满后裁掉多出来的
-                    let (w, h) = cover.bitmap.size();
-                    let k = (64.0 / w as f32).max(36.0 / h as f32);
-                    let (w, h) = (w as f32 * k, h as f32 * k);
-                    let fill = ui
-                        .row()
-                        .absolute()
-                        .left((64.0 - w) / 2.0)
-                        .top((36.0 - h) / 2.0);
-                    fill.children(|ui| {
-                        ui.image(&cover.bitmap).size(w, h);
-                    });
-                }
-            });
-            ui.column().w_fill().children(|ui| {
-                let title = ui.text(&track.title).line_height(20).font_medium().w_fill();
-                title.truncate();
-                let (source, time) = (track.source.label(), format_time(track.duration));
-                let about = ui.text(format_args!("{} · {source} · {time}", track.artist));
-                about
-                    .text_size(12)
-                    .line_height(17)
-                    .muted()
-                    .w_fill()
-                    .truncate();
-            });
+            song_cell(ui, &look, track, cover, false);
             if hovered && !self.selecting {
                 ui.row().gap(2).children(|ui| {
                     let small = |icon, label| {
@@ -642,7 +736,10 @@ impl Gui {
                                 Source::Bilibili => &mut s.bilibili,
                                 Source::Youtube => &mut s.youtube,
                             };
-                            ui.switch(on, "").aria_label(source.label());
+                            ui.row().gap(10).items_center().children(|ui| {
+                                self.login_button(ui, source);
+                                ui.switch(on, "").aria_label(source.label());
+                            });
                         });
                     }
                 });
@@ -720,9 +817,10 @@ impl Gui {
                     rows.setting(
                         ui,
                         "首次使用引导",
-                        "重新显示音源选择页。",
+                        "重新显示音源选择和登录页。",
                         |ui| {
                             if ui.button("打开").small().clicked() {
+                                self.guide_login = false;
                                 self.open(Panel::Onboarding);
                             }
                         },
@@ -910,6 +1008,48 @@ fn segments<T: Copy + PartialEq, const N: usize>(
                 *value = item;
             }
         }
+    });
+}
+
+/// 音源的标志。
+fn badge(ui: &mut Ui<'_>, source: Source) {
+    let (name, color) = match source {
+        Source::Bilibili => ("BILI", Color::hex(0xcc3b70)),
+        Source::Youtube => ("YT", Color::hex(0xd3322b)),
+    };
+    let badge = ui.row().size(38, 38).center().rounded(10).bg(color);
+    badge.children(|ui| {
+        ui.text(name).text_size(12).font_bold().text_color(WHITE);
+    });
+}
+
+/// 缩略图、标题和说明，收藏列表和播放历史共用。
+fn song_cell(ui: &mut Ui<'_>, look: &Look, track: &Track, cover: Option<Cover>, faded: bool) {
+    let thumb = ui.stack().size(64, 36).rounded(6).overflow_hidden();
+    let opacity = if faded { 0.45 } else { 1.0 };
+    thumb.bg(look.fill).opacity(opacity).children(|ui| {
+        if let Some(cover) = cover {
+            // 比例不同的铺满后裁掉多出来的
+            let (w, h) = cover.bitmap.size();
+            let k = (64.0 / w as f32).max(36.0 / h as f32);
+            let (w, h) = (w as f32 * k, h as f32 * k);
+            let fill = ui.row().absolute();
+            let fill = fill.left((64.0 - w) / 2.0).top((36.0 - h) / 2.0);
+            fill.children(|ui| {
+                ui.image(&cover.bitmap).size(w, h);
+            });
+        }
+    });
+    ui.column().w_fill().opacity(opacity).children(|ui| {
+        let title = ui.text(&track.title).line_height(20).font_medium().w_fill();
+        title.truncate();
+        let (source, time) = (track.source.label(), format_time(track.duration));
+        let about = match faded {
+            true => ui.text(format_args!("不感兴趣 · {} · {source}", track.artist)),
+            false => ui.text(format_args!("{} · {source} · {time}", track.artist)),
+        };
+        let about = about.text_size(12).line_height(17).muted();
+        about.w_fill().truncate();
     });
 }
 
