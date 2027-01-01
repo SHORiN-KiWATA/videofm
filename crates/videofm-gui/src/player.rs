@@ -123,16 +123,13 @@ impl Gui {
         let ratio = ui.animate_with("cover-ratio", w / h, motion);
         let w = (room.0.min(room.1 * ratio)).round();
         let h = (w / ratio).round();
-        let logo = self.logo.clone();
         let shadow = BoxShadow::new(30, tint.mix(BLACK, 0.5).alpha(look.shade.a))
             .offset(0, 16)
             .spread(-14);
-        let frame = ui
-            .stack()
-            .size(w, h)
-            .rounded(14)
-            .bg(look.card)
-            .box_shadow(shadow);
+        let mut frame = ui.stack().size(w, h).rounded(14).bg(look.card);
+        if cover.is_some() {
+            frame = frame.box_shadow(shadow);
+        }
         frame.overflow_hidden().children(|ui| {
             match &cover {
                 Some(cover) => {
@@ -140,7 +137,7 @@ impl Gui {
                 }
                 None => {
                     ui.column().fill().center().children(|ui| {
-                        ui.image(&logo).size(72, 72);
+                        ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
                     });
                 }
             }
@@ -172,8 +169,9 @@ impl Gui {
 
     fn vinyl(&mut self, ui: &mut Ui<'_>, side: f32) {
         // 取一下封面，盘心要用它的颜色
-        self.current_cover();
-        let (look, tint) = (self.look, self.tint);
+        let covered = self.current_cover().is_some();
+        let look = self.look;
+        let tint = if covered { self.tint } else { look.accent };
         let playing = self.status().playback == Playback::Playing;
         let ratio = (self.position / self.status().duration.max(1.0)).clamp(0.0, 1.0) as f32;
         let target = if playing { -1.0 + ratio * 24.0 } else { -14.0 };
@@ -330,7 +328,6 @@ impl Gui {
         let timer = self.status().timer;
         let status = self.status();
         let track = status.track.clone();
-        let queued = status.queue.len();
         let (mut chosen, mut action) = (None, None);
         ui.dropdown_menu(&more)
             .side(Side::Top)
@@ -339,13 +336,6 @@ impl Gui {
                 if let Some(track) = &track {
                     action = cover_menu(ui, status, track);
                     ui.menu_separator();
-                }
-                let mut item = ui.menu_item("播放列表").icon(IconName::List);
-                if queued > 0 {
-                    item = item.description(queued);
-                }
-                if item.clicked() {
-                    chosen = Some(Panel::Queue);
                 }
                 if ui.menu_item("不感兴趣列表").icon(IconName::Ban).clicked() {
                     chosen = Some(Panel::Disliked);
@@ -449,10 +439,10 @@ impl Gui {
             .mt(16)
             .justify_between()
             .children(|ui| {
-                let list = IconButton::new(&look, Glyph::Icon(IconName::List), "收藏列表");
+                let list = IconButton::new(&look, Glyph::Icon(IconName::List), "播放列表");
                 let list = list.show(ui, &look);
                 if activated(ui, &list) {
-                    self.open(Panel::Favorites);
+                    self.open_library();
                 }
                 ui.row().gap(20).children(|ui| {
                     let big = |glyph, label| {

@@ -52,13 +52,19 @@ enum Panel {
     Login(Source),
     Search,
     History,
-    Queue,
     Disliked,
     Info,
-    Favorites,
+    /// 播放列表和收藏列表，显示哪个看 [`Library`]。
+    Library,
     Settings,
     Timer,
     About,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Library {
+    Queue,
+    Favorites,
 }
 
 /// 打开窗口，直到关闭。`covers` 是收藏封面的缓存目录，`config` 是用户的配置目录，
@@ -119,6 +125,7 @@ pub struct Gui {
 
     /// 依次叠起来的面板，最后一个在最上面。
     panels: Vec<Panel>,
+    library: Library,
     volume_open: bool,
 
     query: String,
@@ -210,6 +217,9 @@ impl App for Gui {
                         let content = ui.column().w_fill().h_fill().max_w(MAX_CONTENT);
                         content.children(|ui| self.panel(ui, panel));
                     });
+                    if panel == Panel::Search {
+                        self.flights(ui);
+                    }
                 }
             }
         });
@@ -237,11 +247,12 @@ impl Gui {
             look: system,
             themed: None,
             system,
-            tint: Color::hex(0x4d6b88),
+            tint: system.top,
             bars: Bars::default(),
             levels: Vec::new(),
             drawn_at: None,
             panels: Vec::new(),
+            library: Library::Queue,
             volume_open: false,
             query: String::new(),
             minutes: String::new(),
@@ -387,9 +398,7 @@ impl Gui {
 
     /// 换歌时窗口的颜色慢慢过渡。
     fn backdrop_colors(&mut self, ui: &mut Ui<'_>) {
-        let target = self
-            .current_cover()
-            .map_or(Color::hex(0x4d6b88), |c| c.tint);
+        let target = self.current_cover().map_or(self.look.top, |c| c.tint);
         let motion = Motion::new(0.7);
         self.tint = Color {
             r: ui.animate_with("tint-r", target.r, motion),
@@ -426,19 +435,35 @@ impl Gui {
         self.panels.push(panel);
     }
 
+    /// 每次都先显示播放列表。
+    fn open_library(&mut self) {
+        self.library = Library::Queue;
+        self.hovered_row = None;
+        self.open(Panel::Library);
+    }
+
+    fn leave_favorites(&mut self) {
+        self.selecting = false;
+        self.selected.clear();
+        self.renaming = None;
+        self.hovered_row = None;
+    }
+
+    /// 回到主界面。
+    fn close_all(&mut self) {
+        while !self.panels.is_empty() {
+            self.close();
+        }
+    }
+
     fn close(&mut self) {
         match self.panels.pop() {
-            Some(Panel::Favorites) => {
-                self.selecting = false;
-                self.selected.clear();
-                self.renaming = None;
-                self.hovered_row = None;
-            }
+            Some(Panel::Library) => self.leave_favorites(),
             Some(Panel::Search) => {
                 self.hovered_row = None;
                 self.found.picked = None;
             }
-            Some(Panel::History | Panel::Queue) => self.hovered_row = None,
+            Some(Panel::History) => self.hovered_row = None,
             Some(Panel::Login(_)) => {
                 self.qr = None;
                 self.send(Request::CancelLogin);

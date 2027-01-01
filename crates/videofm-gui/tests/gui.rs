@@ -221,6 +221,16 @@ impl Test {
         self.run(300);
     }
 
+    fn favorites(&mut self) {
+        self.click("播放列表");
+        self.ui.click(Role::RadioButton, "收藏列表");
+        self.run(300);
+    }
+
+    fn in_favorites(&self) -> bool {
+        self.ui.find(Role::RadioButton, "收藏列表").is_some()
+    }
+
     fn has(&self, name: &str) -> bool {
         self.ui.find(Role::Label, name).is_some()
     }
@@ -327,14 +337,14 @@ fn looks() {
     light.settings.appearance = Appearance::Light;
     let mut t = Test::new("light", light);
     t.shot("main-light");
-    t.click("收藏列表");
+    t.favorites();
     t.shot("favorites-light");
     let mut empty = status();
     (empty.track, empty.favorite, empty.playback) = (None, false, Playback::Stopped);
     empty.favorites.clear();
     let mut t = Test::new("empty", empty);
     t.shot("empty");
-    t.click("收藏列表");
+    t.favorites();
     assert!(t.has("暂无收藏"));
 }
 
@@ -393,11 +403,17 @@ fn queueing_results() {
     let first = (row.x + 10.0, row.y + 5.0);
     t.ui.move_to(first);
     t.run(200);
-    t.click("加入播放列表");
+    t.ui.click(Role::Button, "加入播放列表");
+    t.run(110);
+    t.shot("flying");
+    t.run(300);
     t.sent(&["enqueue", "1-1"]);
     t.click("收藏");
     t.sent(&["add_favorite", "1-1", "\"group\":\"影之刃零\""]);
-    t.click("不感兴趣");
+    t.ui.click(Role::Button, "不感兴趣");
+    t.run(150);
+    t.shot("leaving");
+    t.run(600);
     t.sent(&["set_disliked", "1-1", "\"on\":true"]);
     t.click("多选");
     t.ui.click_at((first.0, first.1 + 136.0));
@@ -408,8 +424,27 @@ fn queueing_results() {
     t.shot("results-picking");
     t.click("加入播放列表");
     let sent = t.requests().join("");
-    let (a, b) = (sent.find("1-3").unwrap(), sent.find("1-1").unwrap());
+    let (a, b) = (sent.find("1-4").unwrap(), sent.find("1-2").unwrap());
     assert!(a < b, "按点选的先后：{sent}");
+    t.click("多选");
+    t.ui.click_at(first);
+    t.run(100);
+    t.ui.click_at((first.0, first.1 + 136.0));
+    t.run(100);
+    t.click("收藏");
+    let sent = t.requests().join("");
+    assert_eq!(sent.matches("add_favorite").count(), 2, "{sent}");
+    assert!(t.has("已选 2 个"), "收藏后还留在多选");
+    t.ui.click(Role::Button, "不感兴趣");
+    t.run(200);
+    t.shot("leaving-many");
+    t.run(600);
+    let sent = t.requests().join("");
+    assert_eq!(sent.matches("set_disliked").count(), 2, "{sent}");
+    t.click("播放列表");
+    assert!(t.has("播放列表为空"));
+    t.click("关闭");
+    assert!(t.has("影之刃零 1-3"), "关掉播放列表回到搜索结果");
     t.click("多选");
     t.ui.key(Key::Escape);
     t.run(200);
@@ -418,7 +453,7 @@ fn queueing_results() {
     let mut with = status();
     with.queue = with.played.clone();
     let mut t = Test::new("queue", with);
-    open_menu(&mut t, "播放列表");
+    t.click("播放列表");
     t.shot("queue");
     let buttons = t.ui.all(Role::Button).into_iter();
     let remove = { buttons }.find(|b| b.name() == Some("移出播放列表"));
@@ -509,7 +544,7 @@ fn searching() {
 #[test]
 fn favorites() {
     let mut t = Test::new("favorites", status());
-    t.click("收藏列表");
+    t.favorites();
     t.shot("favorites");
     let song = t.ui.get(Role::Label, "Lemon").rect();
     let middle = (song.x + 20.0, song.y + 10.0);
@@ -518,17 +553,17 @@ fn favorites() {
     t.shot("favorites-hover");
     t.click("取消收藏");
     t.sent(&["remove_favorites", "b4"]);
-    assert!(t.has("收藏列表"), "移出时不该开始播放");
+    assert!(t.in_favorites(), "移出时不该开始播放");
 
     t.ui.click_at(middle);
     t.run(300);
     t.sent(&["play_favorites", "\"group\":\"日语\"", "b4"]);
 
-    t.click("收藏列表");
+    t.favorites();
     t.click("播放全部");
     t.sent(&["play_favorites", "\"group\":null"]);
 
-    t.click("收藏列表");
+    t.favorites();
     let rename =
         t.ui.all(Role::Button)
             .into_iter()
@@ -554,10 +589,10 @@ fn favorites() {
     t.click("多选");
     t.ui.key(Key::Escape);
     t.run(200);
-    assert!(t.has("收藏列表"), "先退出多选，不关面板");
+    assert!(t.in_favorites(), "先退出多选，不关面板");
     t.ui.key(Key::Escape);
     t.run(300);
-    assert!(!t.has("收藏列表"));
+    assert!(!t.in_favorites());
 }
 
 #[test]
@@ -740,7 +775,7 @@ fn resizes() {
     ] {
         t.ui.resize(w, h);
         t.run(500);
-        for name in ["取消收藏", "更多", "收藏列表", "静音", "暂停"] {
+        for name in ["取消收藏", "更多", "播放列表", "静音", "暂停"] {
             let r = t.ui.get(Role::Button, name).rect();
             let inside = r.x >= 16.0 && r.x + r.w <= w - 16.0 && r.y + r.h <= h - 8.0;
             assert!(inside, "{w}×{h} 时「{name}」在 {r:?}");

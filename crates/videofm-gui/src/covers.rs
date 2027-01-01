@@ -132,9 +132,6 @@ impl Covers {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        let ids: HashSet<TrackId> = favorites.iter().map(|f| TrackId::from(&f.track)).collect();
-        self.loaded
-            .retain(|(id, size), _| *size == Size::Large || ids.contains(id));
     }
 }
 

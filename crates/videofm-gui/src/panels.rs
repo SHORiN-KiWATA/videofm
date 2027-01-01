@@ -16,7 +16,7 @@ use crate::covers::{Cover, Size};
 use crate::draw::{self, Glyph};
 use crate::look::{Look, WHITE};
 use crate::save::CoverAction;
-use crate::{Gui, IconButton, MAX_CONTENT, Panel, activated, notify, system};
+use crate::{Gui, IconButton, Library, MAX_CONTENT, Panel, activated, notify, system};
 
 enum Row {
     Group { name: String, count: usize },
@@ -31,10 +31,9 @@ impl Gui {
             Panel::Login(Source::Youtube) => "登录 YouTube",
             Panel::Search => "搜索",
             Panel::History => "播放历史",
-            Panel::Queue => "播放列表",
             Panel::Disliked => "不感兴趣列表",
             Panel::Info => "视频信息",
-            Panel::Favorites => "收藏列表",
+            Panel::Library => "",
             Panel::Settings => "设置",
             Panel::Timer => "定时暂停",
             Panel::About => "关于",
@@ -47,7 +46,20 @@ impl Gui {
             .justify_between()
             .drag_window()
             .children(|ui| {
-                ui.text(title).text_size(16).font_semibold();
+                if panel == Panel::Library {
+                    let mut library = self.library;
+                    let items = [
+                        (Library::Queue, "播放列表"),
+                        (Library::Favorites, "收藏列表"),
+                    ];
+                    segments(ui, &self.look, "列表", &mut library, items);
+                    if library != self.library {
+                        self.leave_favorites();
+                        self.library = library;
+                    }
+                } else {
+                    ui.text(title).text_size(16).font_semibold();
+                }
                 let close = IconButton::new(&self.look, Glyph::Icon(IconName::Close), "关闭");
                 let close = close.size(32.0, 16.0).show(ui, &self.look);
                 if activated(ui, &close) {
@@ -59,10 +71,12 @@ impl Gui {
             Panel::Search => ui.column().fill().px(12).children(|ui| self.search(ui)),
             Panel::Login(source) => self.login(ui, source),
             Panel::History => self.history(ui),
-            Panel::Queue => self.queue(ui),
             Panel::Disliked => self.disliked(ui),
             Panel::Info => self.info(ui),
-            Panel::Favorites => self.favorites(ui),
+            Panel::Library => match self.library {
+                Library::Queue => self.queue(ui),
+                Library::Favorites => self.favorites(ui),
+            },
             Panel::Settings => self.settings(ui),
             Panel::Timer => ui.column().fill().px(12).children(|ui| self.timer(ui)),
             Panel::About => self.about(ui),
@@ -516,7 +530,7 @@ impl Gui {
             match self.plain_row(ui, &queue[i], remove, true) {
                 Some(true) => {
                     self.send(Request::PlayQueued { track });
-                    self.close();
+                    self.close_all();
                 }
                 Some(false) => self.send(Request::Dequeue { track: Some(track) }),
                 None => {}
@@ -842,7 +856,7 @@ impl Gui {
 
     fn play_favorites(&mut self, group: Option<String>, track: Option<TrackId>) {
         self.send(Request::PlayFavorites { group, track });
-        self.close();
+        self.close_all();
     }
 
     // ---- 设置 ----

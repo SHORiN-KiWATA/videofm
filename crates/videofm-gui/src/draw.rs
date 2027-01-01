@@ -240,3 +240,28 @@ pub fn countdown(p: &mut Painter<'_>, look: &Look, left: f32) {
         );
     }
 }
+
+/// 没有封面时的标志。
+pub fn emblem(p: &mut Painter<'_>, look: &Look) {
+    let (w, h) = p.size();
+    let stops = [
+        ColorStop::new(look.accent.alpha(0.30), 0.0),
+        ColorStop::new(look.accent.alpha(0.14), 1.0),
+    ];
+    p.fill_gradient(
+        Rect::new(0.0, 0.0, w, h),
+        16.0,
+        GradientShape::Linear(180.0),
+        &stops,
+    );
+    let (c, k) = ((w / 2.0, h / 2.0), w / 48.0);
+    ring(p, c, 9.0 * k, 1.6 * k, look.accent);
+    ring(p, c, 2.6 * k, 1.6 * k, look.accent);
+    let mut path = Path::new();
+    path.arc(c, 5.8 * k, -PI / 2.0, -PI / 5.0);
+    p.stroke_path(
+        &path,
+        StrokeStyle::new(1.6 * k).cap(LineCap::Round),
+        look.accent,
+    );
+}
