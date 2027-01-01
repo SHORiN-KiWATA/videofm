@@ -1,0 +1,410 @@
+//! 用假的后台驱动界面，检查每个操作发出的请求。
+//! 设置 `YBFM_SHOTS=目录` 时顺便存下各页的截图。
+
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use std::{env, fs, io, process, thread};
+
+use cpui::Key;
+use cpui_test::{Harness, Role, Setup};
+use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status};
+use ybfm_core::{Favorite, Settings, Source, Theme, Track};
+use ybfm_gui::{Gui, HEIGHT, WIDTH};
+use ybfm_ipc::Connection;
+
+struct Fake {
+    status: Status,
+    requests: Vec<Request>,
+}
+
+struct Test {
+    ui: Harness<Gui>,
+    fake: Arc<Mutex<Fake>>,
+    dir: PathBuf,
+}
+
+fn track(source: Source, id: &str, title: &str, artist: &str, duration: u32) -> Track {
+    Track {
+        id: id.into(),
+        source,
+        title: title.into(),
+        artist: artist.into(),
+        duration,
+        url: format!("https://example.com/{id}"),
+        cover_url: "http://127.0.0.1:9/none".into(),
+    }
+}
+
+fn status() -> Status {
+    let songs = [
+        (
+            "日语",
+            track(
+                Source::Bilibili,
+                "b2",
+                "红莲华 (THE FIRST TAKE)",
+                "LiSA",
+                245,
+            ),
+        ),
+        (
+            "日语",
+            track(Source::Bilibili, "b4", "Lemon", "米津玄师", 256),
+        ),
+        (
+            "lofi",
+            track(
+                Source::Youtube,
+                "y1",
+                "Lofi Hip Hop · Late Night Rain",
+                "Chilled Studio",
+                218,
+            ),
+        ),
+    ];
+    let favorites: Vec<Favorite> = songs
+        .map(|(g, track)| Favorite {
+            group: g.into(),
+            track,
+        })
+        .into();
+    Status {
+        playback: Playback::Playing,
+        mode: Mode::Fm {
+            query: "日语".into(),
+        },
+        track: Some(favorites[0].track.clone()),
+        position: 54.0,
+        duration: 245.0,
+        favorite: true,
+        favorites,
+        settings: Settings {
+            onboarded: true,
+            ..Settings::default()
+        },
+        timer: None,
+        error: None,
+    }
+}
+
+fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
+    while let Some(request) = connection.receive::<Request>()? {
+        match request {
+            Request::Watch { spectrum: false } => loop {
+                let status = fake.lock().unwrap().status.clone();
+                connection.send(&Push::Status(Box::new(status)))?;
+                thread::sleep(Duration::from_millis(20));
+            },
+            Request::Watch { spectrum: true } => loop {
+                let levels = (0..16).map(|i| 0.75 - 0.03 * (i * i % 17) as f32).collect();
+                connection.send(&Push::Frame {
+                    position: 54.0,
+                    levels,
+                })?;
+                thread::sleep(Duration::from_millis(30));
+            },
+            Request::Describe { .. } => {
+                let details = Details {
+                    quality: "AAC · 319 kbps".into(),
+                    description: "一镜到底的钢琴特别版。\n第二行简介".into(),
+                };
+                connection.send(&Response::Details(details))?;
+            }
+            request => {
+                let mut fake = fake.lock().unwrap();
+                if let Request::SetSettings { settings } = &request {
+                    fake.status.settings = settings.clone();
+                }
+                fake.requests.push(request);
+                connection.send(&Response::Ok(Box::new(fake.status.clone())))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Test {
+    fn new(name: &str, status: Status) -> Self {
+        let dir = env::temp_dir().join(format!("ybfm-gui-{}-{name}", process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        if let Ok(from) = env::var("YBFM_COVERS") {
+            for file in fs::read_dir(from).unwrap().flatten() {
+                fs::copy(file.path(), dir.join(file.file_name())).unwrap();
+            }
+        }
+        let fake = Arc::new(Mutex::new(Fake {
+            status,
+            requests: Vec::new(),
+        }));
+        let server = fake.clone();
+        let connect = Arc::new(move || {
+            let (client, peer) = UnixStream::pair()?;
+            let fake = server.clone();
+            thread::spawn(move || {
+                let _ = Connection::new(peer).and_then(|c| serve(c, &fake));
+            });
+            Connection::new(client)
+        });
+        let setup = Setup::new().size(WIDTH, HEIGHT).scale(2.0);
+        let ui = Harness::with(setup, Gui::new(connect, dir.clone()));
+        let mut test = Self { ui, fake, dir };
+        test.run(600);
+        test
+    }
+
+    /// 让真实时间和界面时间一起走。
+    fn run(&mut self, ms: u64) {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            self.ui.advance(Duration::from_millis(16));
+            thread::sleep(Duration::from_millis(8));
+        }
+    }
+
+    fn click(&mut self, name: &str) {
+        self.ui.click(Role::Button, name);
+        self.run(300);
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.ui.find(Role::Label, name).is_some()
+    }
+
+    fn requests(&self) -> Vec<String> {
+        let requests = std::mem::take(&mut self.fake.lock().unwrap().requests);
+        requests
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap())
+            .collect()
+    }
+
+    #[track_caller]
+    fn sent(&self, parts: &[&str]) {
+        let requests = self.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        for part in parts {
+            assert!(requests[0].contains(part), "{requests:?} 里没有 {part}");
+        }
+    }
+
+    fn shot(&self, name: &str) {
+        let Ok(dir) = env::var("YBFM_SHOTS") else {
+            return;
+        };
+        let image = self.ui.snapshot();
+        let mut out = format!("P6 {} {} 255\n", image.width, image.height).into_bytes();
+        out.extend(
+            image
+                .pixels
+                .iter()
+                .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]),
+        );
+        fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn main_buttons() {
+    let mut t = Test::new("main", status());
+    t.shot("main");
+    t.click("暂停");
+    t.sent(&["toggle"]);
+    t.click("下一首");
+    t.sent(&["next"]);
+    t.click("上一首");
+    t.sent(&["prev"]);
+    t.click("取消收藏");
+    t.sent(&["toggle_favorite"]);
+    t.run(3000);
+
+    let bar = t.ui.get(Role::Slider, "播放进度").rect();
+    t.ui.click_at((bar.x + bar.w / 2.0, bar.y + bar.h / 2.0));
+    t.run(300);
+    t.sent(&["seek", "122."]);
+
+    t.ui.hover(Role::Button, "静音");
+    t.run(300);
+    t.shot("volume");
+    let bar = t.ui.get(Role::Slider, "音量").rect();
+    t.ui.click_at((bar.x + bar.w / 2.0, bar.y + bar.h * 0.75));
+    t.run(300);
+    t.sent(&["\"volume\":25", "\"muted\":false"]);
+    let mute = t.ui.get(Role::Button, "静音").center();
+    t.ui.scroll_at(mute, 0.0, -20.0);
+    t.run(300);
+    t.sent(&["\"volume\":30"]);
+    t.click("静音");
+    t.sent(&["\"muted\":true"]);
+}
+
+#[test]
+fn looks() {
+    let mut vinyl = status();
+    vinyl.settings.show_cover = false;
+    vinyl.timer = Some((1799, 1800));
+    Test::new("vinyl", vinyl.clone()).shot("vinyl");
+    vinyl.settings.theme = Theme::Light;
+    Test::new("vinyl-light", vinyl).shot("vinyl-light");
+    let mut light = status();
+    light.settings.theme = Theme::Light;
+    let mut t = Test::new("light", light);
+    t.shot("main-light");
+    t.click("收藏列表");
+    t.shot("favorites-light");
+    let mut empty = status();
+    (empty.track, empty.favorite, empty.playback) = (None, false, Playback::Stopped);
+    empty.favorites.clear();
+    let mut t = Test::new("empty", empty);
+    t.shot("empty");
+    t.click("收藏列表");
+    assert!(t.has("还没有收藏歌曲"));
+}
+
+#[test]
+fn searching() {
+    let mut t = Test::new("search", status());
+    t.click("搜索 FM");
+    t.shot("search");
+    t.ui.type_text("周杰伦");
+    t.ui.key(Key::Enter);
+    t.run(300);
+    t.sent(&["fm", "周杰伦"]);
+    assert!(!t.has("搜索随机 FM"));
+    t.click("搜索 FM");
+    t.click("Lo-Fi 专注");
+    t.sent(&["fm", "lofi"]);
+}
+
+#[test]
+fn favorites() {
+    let mut t = Test::new("favorites", status());
+    t.click("收藏列表");
+    t.shot("favorites");
+    let song = t.ui.get(Role::Label, "Lemon").rect();
+    let middle = (song.x + 20.0, song.y + 10.0);
+    t.ui.move_to(middle);
+    t.run(200);
+    t.shot("favorites-hover");
+    t.click("移出收藏");
+    t.sent(&["remove_favorites", "b4"]);
+    assert!(t.has("收藏列表"), "移出时不该开始播放");
+
+    t.ui.click_at(middle);
+    t.run(300);
+    t.sent(&["play_favorites", "\"group\":\"日语\"", "b4"]);
+
+    t.click("收藏列表");
+    t.click("播放全部");
+    t.sent(&["play_favorites", "\"group\":null"]);
+
+    t.click("收藏列表");
+    let rename =
+        t.ui.all(Role::Button)
+            .into_iter()
+            .find(|b| b.name() == Some("重命名分组"));
+    let rename = rename.unwrap().rect();
+    t.ui.click_at((rename.x + 10.0, rename.y + 10.0));
+    t.run(300);
+    t.ui.key(Key::SelectAll);
+    t.ui.type_text("动漫");
+    t.ui.key(Key::Enter);
+    t.run(300);
+    t.sent(&["rename_group", "日语", "动漫"]);
+
+    t.click("多选");
+    t.ui.click_at(middle);
+    t.run(200);
+    t.shot("favorites-select");
+    t.click("删除选中项");
+    t.sent(&["remove_favorites", "b4"]);
+
+    t.click("多选");
+    t.ui.key(Key::Escape);
+    t.run(200);
+    assert!(t.has("收藏列表"), "先退出多选，不关面板");
+    t.ui.key(Key::Escape);
+    t.run(300);
+    assert!(!t.has("收藏列表"));
+}
+
+#[test]
+fn details() {
+    let mut t = Test::new("info", status());
+    t.click("视频信息");
+    t.shot("info");
+    assert!(t.has("AAC · 319 kbps"));
+    t.ui.scroll_at((200.0, 300.0), 0.0, 2000.0);
+    t.run(500);
+    t.shot("info-end");
+    t.click("复制链接");
+    t.click("关闭");
+    assert!(!t.has("AAC · 319 kbps"));
+}
+
+fn open_menu(t: &mut Test, item: &str) {
+    t.click("更多");
+    if item == "设置" {
+        t.shot("menu");
+    }
+    t.ui.click(Role::MenuItem, item);
+    t.run(400);
+}
+
+#[test]
+fn settings() {
+    let mut t = Test::new("settings", status());
+    open_menu(&mut t, "设置");
+    t.shot("settings");
+    t.ui.click(Role::Switch, "YouTube");
+    t.run(300);
+    t.sent(&["\"youtube\":false", "\"bilibili\":true"]);
+    t.ui.click(Role::Switch, "Bilibili");
+    t.run(300);
+    assert_eq!(t.requests().len(), 0, "不能关掉最后一个音源");
+    t.ui.click(Role::RadioButton, "浅色");
+    t.run(300);
+    t.sent(&["\"theme\":\"light\""]);
+    t.click("关闭");
+    open_menu(&mut t, "关于");
+    t.shot("about");
+}
+
+#[test]
+fn timer() {
+    let mut t = Test::new("timer", status());
+    open_menu(&mut t, "定时");
+    t.shot("timer");
+    t.ui.type_text("999");
+    t.ui.key(Key::Enter);
+    t.run(200);
+    assert_eq!(t.requests().len(), 0);
+    t.click("30 分钟");
+    t.sent(&["timer", "30"]);
+    t.fake.lock().unwrap().status.timer = Some((1200, 1800));
+    t.run(300);
+    t.shot("timer-running");
+    t.click("取消定时");
+    t.sent(&["timer", "\"minutes\":0"]);
+}
+
+#[test]
+fn first_use() {
+    let mut first = status();
+    first.settings.onboarded = false;
+    let mut t = Test::new("first", first);
+    t.shot("onboarding");
+    t.ui.key(Key::Escape);
+    t.run(200);
+    assert!(t.has("选择你的音乐来源"), "还没选完不能跳过");
+    t.click("开始听歌");
+    t.sent(&["\"onboarded\":true"]);
+    assert!(t.has("搜索随机 FM"));
+}

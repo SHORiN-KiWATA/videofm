@@ -9,5 +9,6 @@ serde.workspace = true
 serde_json.workspace = true
 ybfm-core.workspace = true
 ybfm-daemon = { path = "../ybfm-daemon" }
+ybfm-gui = { path = "../ybfm-gui" }
 ybfm-ipc = { path = "../ybfm-ipc" }
 ybfm-source = { path = "../ybfm-source" }

@@ -1,6 +1,7 @@
 //! 命令行。
 
 use std::io::{self, Write};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +19,7 @@ ybfm：按关键词随机播放 Bilibili 和 YouTube 音乐
 
 用法：ybfm <命令> [--json] [--no-wait]
 
+  gui              打开界面
   fm [关键词]      开始随机 FM
   status           播放状态
   play / pause / toggle / next / prev
@@ -84,6 +86,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("guide" | "--guide", _) => print(GUIDE),
         ("-V" | "--version", _) => print(concat!("ybfm ", env!("CARGO_PKG_VERSION"), "\n")),
         ("daemon", []) => Ok(service::run(&cli.paths)?),
+        ("gui", []) => gui(cli.paths),
         ("fm", words) => {
             if let Some(option) = words.iter().find(|w| w.starts_with("--") && !literal) {
                 return usage(format!("不认识的选项：{option}"));
@@ -113,6 +116,12 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("quit", []) => cli.quit(),
         _ => usage(format!("命令不正确：{}", words.join(" "))),
     }
+}
+
+fn gui(paths: Paths) -> Outcome {
+    let covers = paths.covers();
+    let connect = move || service::connect(&paths);
+    ybfm_gui::run(Arc::new(connect), covers).map_err(Failure::Failed)
 }
 
 /// 输出到已经关闭的管道（例如 `| head`）时不报错。

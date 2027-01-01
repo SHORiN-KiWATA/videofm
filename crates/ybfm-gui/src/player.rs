@@ -1,0 +1,545 @@
+//! 主界面。
+
+use cpui::{Align, BoxShadow, CursorIcon, IconName, Key, Motion, Rect, Side, Ui, accesskit::Role};
+use ybfm_core::protocol::{Mode, Playback, Request};
+use ybfm_core::{Source, format_time};
+
+use crate::draw::{self, Glyph};
+use crate::look::{BILIBILI, BLACK, WHITE, YOUTUBE};
+use crate::{Gui, HOLD, IconButton, Panel, activated, knob, notify};
+
+const COVER: (f32, f32) = (356.0, 200.0);
+const VINYL: f32 = 204.0;
+/// 唱片转一圈的秒数。
+const TURN: f64 = 14.0;
+
+impl Gui {
+    pub(crate) fn player(&mut self, ui: &mut Ui<'_>) {
+        ui.column()
+            .absolute()
+            .inset(0)
+            .items_center()
+            .children(|ui| {
+                self.drag_strip(ui);
+                let show_cover = self.status().settings.show_cover;
+                ui.column().size(COVER.0, VINYL).center().children(|ui| {
+                    if show_cover {
+                        self.cover(ui)
+                    } else {
+                        self.vinyl(ui)
+                    }
+                });
+                self.titles(ui);
+                self.spectrum(ui);
+                self.actions(ui);
+                self.progress(ui);
+                self.transport(ui);
+            });
+    }
+
+    fn drag_strip(&mut self, ui: &mut Ui<'_>) {
+        let timer = self.status().timer;
+        let accent = self.look.accent;
+        ui.row()
+            .w_fill()
+            .h(24)
+            .px(14)
+            .justify_end()
+            .drag_window()
+            .children(|ui| {
+                if let Some((left, _)) = timer {
+                    let pill = ui
+                        .row()
+                        .h(18)
+                        .px(8)
+                        .rounded_full()
+                        .hover(|s| s.bg(self.look.fill));
+                    let (_, pill) = pill.children_with_response(|ui| {
+                        ui.text(format_time(left))
+                            .text_size(12)
+                            .tabular_nums(true)
+                            .text_color(accent);
+                    });
+                    if pill.clicked() {
+                        self.open(Panel::Timer);
+                    }
+                }
+            });
+    }
+
+    fn cover(&mut self, ui: &mut Ui<'_>) {
+        let (look, tint) = (self.look, self.tint);
+        let source = self.status().track.as_ref().map(|t| t.source);
+        let cover = self.current_cover();
+        let (w, h) = cover.as_ref().map_or(COVER, |c| fit(c.bitmap.size()));
+        let motion = Motion::new(0.36).cubic_bezier(0.22, 1.0, 0.36, 1.0);
+        let w = ui.animate_with("cover-w", w / 100.0, motion) * 100.0;
+        let h = ui.animate_with("cover-h", h / 100.0, motion) * 100.0;
+        let shadow = BoxShadow::new(30, tint.mix(BLACK, 0.5).alpha(look.shade.a))
+            .offset(0, 16)
+            .spread(-14);
+        let frame = ui
+            .stack()
+            .size(w, h)
+            .rounded(14)
+            .bg(look.card)
+            .box_shadow(shadow);
+        frame.overflow_hidden().children(|ui| {
+            match &cover {
+                Some(cover) => {
+                    ui.image(&cover.bitmap).size(w, h);
+                }
+                None => {
+                    ui.column().fill().center().children(|ui| {
+                        ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
+                    });
+                }
+            }
+            if let Some(source) = source {
+                let dot = if source == Source::Bilibili {
+                    BILIBILI
+                } else {
+                    YOUTUBE
+                };
+                let tag = ui.row().absolute().right(10).bottom(10).h(22).px(9).gap(6);
+                tag.rounded_full()
+                    .bg(cpui::Color::hex(0x0c0e12).alpha(0.58))
+                    .children(|ui| {
+                        ui.row().size(6, 6).rounded_full().bg(dot).children(|_| {});
+                        ui.text(source.label())
+                            .text_size(12)
+                            .font_medium()
+                            .text_color(WHITE);
+                    });
+            }
+        });
+    }
+
+    fn vinyl(&mut self, ui: &mut Ui<'_>) {
+        // 取一下封面，盘心要用它的颜色
+        self.current_cover();
+        let (look, tint) = (self.look, self.tint);
+        let playing = self.status().playback == Playback::Playing;
+        let ratio = (self.position / self.status().duration.max(1.0)).clamp(0.0, 1.0) as f32;
+        let target = if playing { -1.0 + ratio * 24.0 } else { -14.0 };
+        let motion = Motion::new(0.62).cubic_bezier(0.22, 1.0, 0.36, 1.0);
+        let arm = ui.animate_with("arm", target / 40.0, motion) * 40.0;
+        let turned = (self.position / TURN).fract() as f32 * 360.0;
+        ui.stack().size(VINYL, VINYL).children(|ui| {
+            let shadow = BoxShadow::new(30, look.shade).offset(0, 16).spread(-10);
+            let round = ui
+                .row()
+                .absolute()
+                .inset(4)
+                .rounded_full()
+                .box_shadow(shadow);
+            round.children(|_| {});
+            ui.row().absolute().inset(0).children(|ui| {
+                ui.canvas(VINYL, VINYL)
+                    .pointer_events_none()
+                    .paint(draw::record);
+            });
+            ui.row().absolute().inset(65).children(|ui| {
+                let side = VINYL - 130.0;
+                let label = ui.canvas(side, side).pointer_events_none();
+                label.paint(|p| draw::label(p, tint, turned));
+            });
+            ui.row().absolute().top(0).right(0).children(|ui| {
+                let canvas = ui.canvas(90, 130).pointer_events_none();
+                canvas.paint(|p| draw::arm(p, arm, look.accent));
+            });
+        });
+    }
+
+    fn titles(&mut self, ui: &mut Ui<'_>) {
+        let status = self.status();
+        let loading = status.playback == Playback::Loading;
+        let (title, artist) = match (&status.track, &status.mode) {
+            (None, Mode::Fm { query }) if loading => {
+                (format!("正在寻找「{query}」"), "马上就好".to_owned())
+            }
+            (None, _) => ("还没有播放".into(), "点搜索，或者直接按播放".into()),
+            (Some(t), _) if loading => (t.title.clone(), "正在加载…".into()),
+            (Some(t), _) => (t.title.clone(), t.artist.clone()),
+        };
+        let mode = self.describe_mode();
+        ui.column().w(COVER.0).mt(20).gap(2).children(|ui| {
+            let line = ui
+                .text(&title)
+                .text_size(16)
+                .line_height(24)
+                .font_semibold()
+                .w_fill();
+            let line = line.truncate().text_align(Align::Center).response();
+            ui.tooltip(&line, format_args!("{title}\n{mode}"));
+            let line = ui
+                .text(&artist)
+                .text_size(14)
+                .line_height(20)
+                .muted()
+                .w_fill();
+            line.truncate().text_align(Align::Center);
+        });
+    }
+
+    fn spectrum(&mut self, ui: &mut Ui<'_>) {
+        let now = ui.elapsed();
+        let dt = self
+            .drawn_at
+            .map_or(0.0, |last| now.saturating_sub(last).as_secs_f32())
+            .min(0.1);
+        self.drawn_at = Some(now);
+        let playing = self.status().playback == Playback::Playing;
+        let moving = self.bars.ease(&self.levels, playing, dt);
+        // 播放时每来一份数据就会重画，停下后自己画到落平为止
+        if moving && !playing {
+            ui.request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        let accent = self.look.accent;
+        ui.row().mt(18).children(|ui| {
+            let canvas = ui.canvas(COVER.0, 48).pointer_events_none();
+            canvas.paint(|p| self.bars.paint(p, accent));
+        });
+    }
+
+    fn actions(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let has_track = self.status().track.is_some();
+        let favorite = self.status().favorite;
+        ui.row().w(376).mt(18).children(|ui| {
+            let (glyph, label) = match favorite {
+                true => (Glyph::Heart, "取消收藏"),
+                false => (Glyph::Icon(IconName::Heart), "收藏"),
+            };
+            let mut heart = IconButton::new(&look, glyph, label);
+            if favorite {
+                heart = heart.color(look.heart);
+            }
+            heart.enabled = has_track;
+            let heart = heart.show(ui, &look);
+            if activated(ui, &heart) && has_track {
+                let text = match &self.status().mode {
+                    _ if favorite => "已取消收藏".to_owned(),
+                    Mode::Fm { query } => format!("已收藏到分组「{query}」"),
+                    Mode::Favorites { group } => {
+                        format!("已收藏到分组「{}」", group.as_deref().unwrap_or("默认收藏"))
+                    }
+                };
+                self.send(Request::ToggleFavorite);
+                notify(ui, &text);
+            }
+            space(ui, 56.0);
+            let mut info = IconButton::new(&look, Glyph::Icon(IconName::Info), "视频信息");
+            info.enabled = has_track;
+            let info = info.show(ui, &look);
+            if activated(ui, &info)
+                && let Some(track) = self.status().track.clone()
+            {
+                self.show_info(track);
+            }
+            space(ui, 104.0);
+            let search = IconButton::new(&look, Glyph::Icon(IconName::Search), "搜索 FM");
+            let search = search.show(ui, &look);
+            if activated(ui, &search) {
+                self.open(Panel::Search);
+            }
+            space(ui, 56.0);
+            self.menu(ui);
+        });
+    }
+
+    fn menu(&mut self, ui: &mut Ui<'_>) {
+        let more = IconButton::new(&self.look, Glyph::MenuDots, "更多").show(ui, &self.look);
+        let timer = self.status().timer;
+        let mut chosen = None;
+        ui.dropdown_menu(&more)
+            .side(Side::Top)
+            .align(Align::End)
+            .children(|ui| {
+                let mut item = ui.menu_item("定时").icon(IconName::Timer);
+                if let Some((left, _)) = timer {
+                    item = item.description(format_time(left));
+                }
+                if item.clicked() {
+                    chosen = Some(Panel::Timer);
+                }
+                if ui.menu_item("设置").icon(IconName::Settings).clicked() {
+                    chosen = Some(Panel::Settings);
+                }
+                if ui.menu_item("关于").icon(IconName::Info).clicked() {
+                    chosen = Some(Panel::About);
+                }
+            });
+        if let Some(panel) = chosen {
+            self.open(panel);
+        }
+    }
+
+    fn progress(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let duration = self.status().duration;
+        let position = self
+            .seeking
+            .unwrap_or(self.position)
+            .clamp(0.0, duration.max(0.0));
+        let ratio = if duration > 0.0 {
+            (position / duration) as f32
+        } else {
+            0.0
+        };
+        ui.row().w(COVER.0).mt(8).gap(10).children(|ui| {
+            // 一小时以上的要宽一些，左右留一样宽，滑轨才居中
+            let side = if duration >= 3600.0 { 48 } else { 36 };
+            let time = |ui: &mut Ui<'_>, seconds: f64, align| {
+                let text = ui.text(format_time(seconds as u32)).text_size(12).muted();
+                text.tabular_nums(true).w(side).text_align(align);
+            };
+            time(ui, position, Align::Start);
+            let width = COVER.0 - 20.0 - 2.0 * side as f32;
+            let canvas = ui
+                .canvas(width, 24)
+                .keys(&[Key::Left, Key::Right])
+                .rounded(12);
+            let canvas = canvas.aria_role(Role::Slider).aria_label("播放进度");
+            let track = canvas.aria_range(position, 0.0, duration).paint(|p| {
+                let r = p.response();
+                p.rounded(Rect::new(0.0, 9.5, width, 5.0), 2.5, look.rail);
+                let x = (width * ratio * 4.0).round() / 4.0;
+                if x >= 1.0 {
+                    p.rounded(Rect::new(0.0, 9.5, x.max(5.0), 5.0), 2.5, look.accent);
+                }
+                if r.hovered() || r.pressed() || r.focus_ring() > 0.0 {
+                    knob(
+                        p,
+                        x.clamp(7.0, width - 7.0),
+                        12.0,
+                        if r.pressed() { 8.0 } else { 7.0 },
+                    );
+                }
+            });
+            time(ui, duration, Align::End);
+            if track.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            let mut target = None;
+            if track.pressed() {
+                if let Some((x, _)) = ui.pointer() {
+                    let at = ((x - track.rect().x) / width).clamp(0.0, 1.0);
+                    self.seeking = Some(f64::from(at) * duration);
+                }
+            } else {
+                target = self.seeking.take();
+            }
+            for (key, step) in [(Key::Left, -5.0), (Key::Right, 5.0)] {
+                if ui.key_pressed_on(&track, key) {
+                    target = Some((position + step).clamp(0.0, duration));
+                }
+            }
+            if let Some(seconds) = target
+                && self.status().track.is_some()
+            {
+                self.position = seconds;
+                self.position_held = Some(ui.elapsed() + HOLD);
+                self.send(Request::Seek { seconds });
+            }
+        });
+    }
+
+    fn transport(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let count = self.status().favorites.len();
+        ui.row().w(376).mt(16).justify_between().children(|ui| {
+            ui.stack().size(40, 40).children(|ui| {
+                let list = IconButton::new(&look, Glyph::Icon(IconName::List), "收藏列表");
+                let list = list.show(ui, &look);
+                if activated(ui, &list) {
+                    self.open(Panel::Favorites);
+                }
+                if count > 0 {
+                    let badge = ui
+                        .row()
+                        .absolute()
+                        .top(3)
+                        .left(23)
+                        .h(16)
+                        .min_w(16)
+                        .px(4)
+                        .center();
+                    let badge = badge.rounded_full().bg(look.bottom.mix(look.ink, 0.2));
+                    badge.children(|ui| {
+                        let text = ui.text(count.min(999)).text_size(10).line_height(16);
+                        text.font_semibold().tabular_nums(true);
+                    });
+                }
+            });
+            ui.row().gap(20).children(|ui| {
+                let big = |glyph, label| {
+                    IconButton::new(&look, glyph, label)
+                        .size(44.0, 24.0)
+                        .color(look.ink)
+                };
+                let previous = big(Glyph::Previous, "上一首").show(ui, &look);
+                if activated(ui, &previous) {
+                    self.send(Request::Prev);
+                }
+                self.play_button(ui);
+                let next = big(Glyph::Next, "下一首").show(ui, &look);
+                if activated(ui, &next) {
+                    self.send(Request::Next);
+                }
+            });
+            self.volume(ui);
+        });
+    }
+
+    fn play_button(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let (glyph, label) = match self.playing() {
+            true => (Glyph::Pause, "暂停"),
+            false => (Glyph::Play, "播放"),
+        };
+        let shadow = BoxShadow::new(18, look.accent.mix(BLACK, 0.55).alpha(0.5))
+            .offset(0, 8)
+            .spread(-8);
+        let play = ui
+            .row()
+            .size(60, 60)
+            .rounded_full()
+            .box_shadow(shadow)
+            .children(|ui| {
+                let canvas = ui
+                    .canvas(60, 60)
+                    .keys(&[Key::Enter, Key::Space])
+                    .rounded(30);
+                canvas.aria_role(Role::Button).aria_label(label).paint(|p| {
+                    let r = p.response();
+                    let inset = if r.pressed() { 1.8 } else { 0.0 };
+                    let side = 60.0 - inset * 2.0;
+                    let light = if r.hovered() { 0.14 } else { 0.0 };
+                    let area = Rect::new(inset, inset, side, side);
+                    p.rounded(area, side / 2.0, look.accent.mix(WHITE, light));
+                    // 三角的重心偏左，往右挪一点才居中
+                    let x = if glyph == Glyph::Play { 17.8 } else { 17.0 };
+                    draw::glyph(p, glyph, Rect::new(x, 17.0, 26.0, 26.0), look.on_accent);
+                })
+            });
+        if play.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if activated(ui, &play) {
+            self.send(Request::Toggle);
+        }
+    }
+
+    fn volume(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let settings = &self.status().settings;
+        let volume = if settings.muted { 0 } else { settings.volume };
+        let shown = ui.animate("volume", if self.volume_open { 1.0 } else { 0.0 });
+        let mut target = None;
+        let (_, anchor) = ui.stack().size(40, 40).children_with_response(|ui| {
+            let icon = match volume {
+                0 => IconName::VolumeOff,
+                1..=50 => IconName::Volume,
+                _ => IconName::VolumeHigh,
+            };
+            let label = if volume == 0 {
+                "取消静音"
+            } else {
+                "静音"
+            };
+            let mute = IconButton::new(&look, Glyph::Icon(icon), label).show(ui, &look);
+            if activated(ui, &mute) {
+                self.change_settings(ui, |s| {
+                    if s.muted || s.volume == 0 {
+                        s.muted = false;
+                        s.volume = if s.volume == 0 { 75 } else { s.volume };
+                    } else {
+                        s.muted = true;
+                    }
+                });
+            }
+            if shown <= 0.0 {
+                return;
+            }
+            // 下面留 6 像素接住指针，从图标移上来时不会断开
+            let bridge = ui
+                .column()
+                .absolute()
+                .bottom(40)
+                .right(-2)
+                .w(44)
+                .pb(6)
+                .opacity(shown);
+            bridge.children(|ui| {
+                let shadow = BoxShadow::new(30, BLACK.alpha(0.4))
+                    .offset(0, 10)
+                    .spread(-6);
+                let card = ui
+                    .column()
+                    .w(44)
+                    .pt(12)
+                    .pb(14)
+                    .gap(10)
+                    .items_center()
+                    .rounded(16);
+                let card = card
+                    .bg(look.card_solid)
+                    .border(1, look.border)
+                    .box_shadow(shadow);
+                card.children(|ui| {
+                    let text = ui.text(volume).text_size(12).line_height(12).muted();
+                    text.tabular_nums(true);
+                    let slider = ui.canvas(24, 106).keys(&[Key::Up, Key::Down]).rounded(12);
+                    let slider = slider.aria_role(Role::Slider).aria_label("音量");
+                    let slider = slider.aria_range(f64::from(volume), 0.0, 100.0).paint(|p| {
+                        let h = 106.0;
+                        let fill = h * f32::from(volume) / 100.0;
+                        p.rounded(Rect::new(9.0, 0.0, 6.0, h), 3.0, look.rail);
+                        if fill >= 1.0 {
+                            let fill = fill.max(6.0);
+                            p.rounded(Rect::new(9.0, h - fill, 6.0, fill), 3.0, look.accent);
+                        }
+                        let r = if p.response().pressed() { 8.0 } else { 7.0 };
+                        knob(p, 12.0, (h - fill).clamp(7.0, h - 7.0), r);
+                    });
+                    if slider.pressed()
+                        && let Some((_, y)) = ui.pointer()
+                    {
+                        let at = (slider.rect().y + 106.0 - y) / 106.0;
+                        target = Some((at * 100.0).round() as i32);
+                    }
+                    for (key, step) in [(Key::Up, 5), (Key::Down, -5)] {
+                        if ui.key_pressed_on(&slider, key) {
+                            target = Some(i32::from(volume) + step);
+                        }
+                    }
+                });
+            });
+        });
+        let open = anchor.hovered() || anchor.pressed();
+        if open != self.volume_open {
+            self.volume_open = open;
+            ui.request_repaint();
+        }
+        let scroll = ui.input().scroll;
+        if anchor.hovered() && scroll != 0.0 {
+            target = Some(i32::from(volume) + if scroll < 0.0 { 5 } else { -5 });
+        }
+        if let Some(target) = target {
+            let target = target.clamp(0, 100) as u8;
+            self.change_settings(ui, |s| (s.volume, s.muted) = (target, false));
+        }
+    }
+}
+
+fn space(ui: &mut Ui<'_>, width: f32) {
+    ui.row().w(width).children(|_| {});
+}
+
+/// 按封面本来的比例，放进给定的大小。
+fn fit((w, h): (u32, u32)) -> (f32, f32) {
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    let k = (COVER.0 / w).min(COVER.1 / h);
+    ((w * k).round(), (h * k).round())
+}

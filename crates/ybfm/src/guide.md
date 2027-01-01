@@ -13,6 +13,7 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐，边下边播。�
     ybfm seek 90          跳到第 90 秒，也可以写 1:30、+15、-15
     ybfm timer 30         30 分钟后暂停，0 为取消
     ybfm info             当前视频的音质、链接和简介
+    ybfm gui              打开界面（会一直占用终端，直到关窗）
     ybfm quit             停止播放并退出后台
 
 ## 收藏

@@ -837,6 +837,14 @@ impl Engine {
     fn change_favorites(&mut self, change: impl FnOnce(&mut Vec<Favorite>)) -> Result<(), String> {
         let mut favorites = self.favorites.clone();
         change(&mut favorites);
+        // 同组的排在一起，播放顺序就和列表上看到的一样
+        let mut groups: Vec<String> = Vec::new();
+        for favorite in &favorites {
+            if !groups.contains(&favorite.group) {
+                groups.push(favorite.group.clone());
+            }
+        }
+        favorites.sort_by_key(|f| groups.iter().position(|g| *g == f.group));
         if favorites != self.favorites {
             self.store
                 .save_favorites(&favorites)

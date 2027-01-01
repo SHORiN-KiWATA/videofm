@@ -7,6 +7,7 @@ use std::path::PathBuf;
 pub struct Paths {
     pub config: PathBuf,
     pub data: PathBuf,
+    pub cache: PathBuf,
     pub runtime: PathBuf,
 }
 
@@ -14,6 +15,7 @@ impl Paths {
     pub fn new() -> io::Result<Self> {
         let config = base("XDG_CONFIG_HOME", ".config")?;
         let data = base("XDG_DATA_HOME", ".local/share")?;
+        let cache = base("XDG_CACHE_HOME", ".cache")?;
         let runtime = match absolute("XDG_RUNTIME_DIR") {
             Some(dir) => dir,
             None => base("XDG_STATE_HOME", ".local/state")?,
@@ -21,12 +23,17 @@ impl Paths {
         Ok(Self {
             config: config.join("ybfm"),
             data: data.join("ybfm"),
+            cache: cache.join("ybfm"),
             runtime: runtime.join("ybfm"),
         })
     }
 
     pub fn socket(&self) -> PathBuf {
         self.runtime.join("daemon.sock")
+    }
+
+    pub fn covers(&self) -> PathBuf {
+        self.cache.join("covers")
     }
 
     pub fn lock(&self) -> PathBuf {
