@@ -1,7 +1,7 @@
-use crate::model::{PlayMode, RadioState, Track};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
+use ybcm_core::model::{PlayMode, RadioState, Track};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueueState {
@@ -64,6 +64,32 @@ impl QueueState {
 
     pub fn current_track(&self) -> Option<&Track> {
         self.current_index.and_then(|i| self.tracks.get(i))
+    }
+
+    pub fn peek_next_track(&self) -> Option<&Track> {
+        let len = self.tracks.len();
+        if len == 0 {
+            return None;
+        }
+        let next_idx = match self.mode {
+            PlayMode::Single => self.current_index?,
+            PlayMode::Loop => match self.current_index {
+                Some(i) => (i + 1) % len,
+                None => 0,
+            },
+            PlayMode::Sequential => match self.current_index {
+                Some(i) if i + 1 < len => i + 1,
+                _ => return None,
+            },
+            PlayMode::Shuffle => {
+                // Best-effort prefetch of the next index in list if available
+                match self.current_index {
+                    Some(i) if len > 1 => (i + 1) % len,
+                    _ => return None,
+                }
+            }
+        };
+        self.tracks.get(next_idx)
     }
 
     pub fn record_played(&mut self, index: usize) {
@@ -209,9 +235,6 @@ impl QueueState {
         self.history.clear();
     }
 
-    /// Compute the next track index to play.
-    /// `auto_advance` is true when triggered by EOF (so Single mode repeats current track),
-    /// and false when triggered explicitly by `ybcm next`.
     pub fn advance_next(&mut self, auto_advance: bool) -> Option<usize> {
         if self.tracks.is_empty() {
             self.current_index = None;
@@ -270,7 +293,6 @@ impl QueueState {
             return None;
         }
 
-        // Pop current from history if present, then pop previous
         if let Some(cur) = self.current_index
             && self.history.last().copied() == Some(cur)
         {
@@ -331,7 +353,7 @@ fn seed_rng() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Source;
+    use ybcm_core::model::Source;
 
     fn mk_track(n: usize) -> Track {
         Track {
@@ -341,6 +363,8 @@ mod tests {
             artist: "Artist".to_string(),
             duration_sec: Some(180),
             url: format!("https://example.com/{n}"),
+            cover_url: None,
+            audio_quality: None,
         }
     }
 
@@ -400,7 +424,7 @@ mod tests {
     fn remove_and_move_preserve_current_track() {
         let mut q = QueueState::new(80);
         q.add_tracks(vec![mk_track(1), mk_track(2), mk_track(3)], false);
-        q.select_index(1).unwrap(); // Track 2
+        q.select_index(1).unwrap();
         q.move_track(1, 2).unwrap();
         assert_eq!(q.current_index, Some(2));
         assert_eq!(q.current_track().unwrap().id, "id2");

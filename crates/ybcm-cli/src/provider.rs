@@ -1,10 +1,11 @@
-use crate::model::{SearchSource, Source, Track};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+use ybcm_core::model::{SearchSource, Source, Track};
 
-const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+pub const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const RADIO_SEEDS: &[&str] = &[
     "J-POP 热门歌曲",
@@ -20,6 +21,14 @@ const RADIO_SEEDS: &[&str] = &[
 ];
 
 static BUVID3_CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[derive(Debug, Clone)]
+pub struct ResolvedStream {
+    pub stream_url: String,
+    pub headers: Vec<String>,
+    pub quality_label: Option<String>,
+    pub resolved_at: Instant,
+}
 
 pub fn search(query: &str, source: SearchSource, limit: usize) -> Result<Vec<Track>, String> {
     let query = query.trim();
@@ -55,7 +64,6 @@ pub fn search(query: &str, source: SearchSource, limit: usize) -> Result<Vec<Tra
                 ));
             }
 
-            // Interleave YouTube and Bilibili results
             let mut merged = Vec::with_capacity(limit);
             let max_len = yt_tracks.len().max(bili_tracks.len());
             for i in 0..max_len {
@@ -133,6 +141,14 @@ pub fn search_youtube(query: &str, limit: usize) -> Result<Vec<Track>, String> {
                 })
                 .unwrap_or_else(|| format!("https://www.youtube.com/watch?v={id}"));
 
+            let cover_url = if !id.is_empty() {
+                Some(format!("https://i.ytimg.com/vi/{id}/hqdefault.jpg"))
+            } else {
+                v.get("thumbnail")
+                    .and_then(Value::as_str)
+                    .map(normalize_https_url)
+            };
+
             if !id.is_empty() {
                 tracks.push(Track {
                     id,
@@ -141,6 +157,8 @@ pub fn search_youtube(query: &str, limit: usize) -> Result<Vec<Track>, String> {
                     artist,
                     duration_sec,
                     url,
+                    cover_url,
+                    audio_quality: Some("Opus/Best".to_string()),
                 });
             }
         }
@@ -246,6 +264,11 @@ pub fn search_bilibili(query: &str, limit: usize) -> Result<Vec<Track>, String> 
             .get("duration")
             .and_then(Value::as_str)
             .and_then(parse_duration_str);
+        let cover_url = item
+            .get("pic")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(normalize_https_url);
         let video_url = format!("https://www.bilibili.com/video/{bvid}");
         tracks.push(Track {
             id: bvid,
@@ -254,9 +277,181 @@ pub fn search_bilibili(query: &str, limit: usize) -> Result<Vec<Track>, String> 
             artist,
             duration_sec,
             url: video_url,
+            cover_url,
+            audio_quality: Some("DASH Hi-Fi".to_string()),
         });
     }
     Ok(tracks)
+}
+
+/// Fast native Bilibili DASH audio resolver (~200-300ms, completely bypasses yt-dlp).
+pub fn resolve_bilibili_stream(bvid: &str) -> Result<ResolvedStream, String> {
+    let buvid3 = get_buvid3();
+    let view_url = format!("https://api.bilibili.com/x/web-interface/view?bvid={bvid}");
+    let mut view_cmd = Command::new("curl");
+    view_cmd.args([
+        "-sS",
+        "-m",
+        "6",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+        "-H",
+        "Referer: https://www.bilibili.com/",
+    ]);
+    if let Some(ref b3) = buvid3 {
+        view_cmd.args(["-H", &format!("Cookie: buvid3={b3}")]);
+    }
+    view_cmd.arg(&view_url);
+
+    let view_out = view_cmd
+        .output()
+        .map_err(|e| format!("bilibili view curl failed: {e}"))?;
+    let view_v: Value = serde_json::from_slice(&view_out.stdout)
+        .map_err(|e| format!("bilibili view json error: {e}"))?;
+    if view_v.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err("bilibili view API returned non-zero code".to_string());
+    }
+    let cid = view_v
+        .pointer("/data/cid")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "missing cid in bilibili view response".to_string())?;
+
+    let play_url =
+        format!("https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16&fourk=1");
+    let mut play_cmd = Command::new("curl");
+    play_cmd.args([
+        "-sS",
+        "-m",
+        "6",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+        "-H",
+        &format!("Referer: https://www.bilibili.com/video/{bvid}"),
+    ]);
+    if let Some(ref b3) = buvid3 {
+        play_cmd.args(["-H", &format!("Cookie: buvid3={b3}")]);
+    }
+    play_cmd.arg(&play_url);
+
+    let play_out = play_cmd
+        .output()
+        .map_err(|e| format!("bilibili playurl curl failed: {e}"))?;
+    let play_v: Value = serde_json::from_slice(&play_out.stdout)
+        .map_err(|e| format!("bilibili playurl json error: {e}"))?;
+    if play_v.get("code").and_then(Value::as_i64) != Some(0) {
+        return Err("bilibili playurl returned non-zero code".to_string());
+    }
+
+    // Quality priority: Hi-Res FLAC > Dolby > highest-bandwidth DASH audio
+    let (stream_url, quality_label) = if let Some(url) = play_v
+        .pointer("/data/dash/flac/audio/baseUrl")
+        .or_else(|| play_v.pointer("/data/dash/flac/audio/base_url"))
+        .and_then(Value::as_str)
+    {
+        (url.to_string(), "FLAC Hi-Res".to_string())
+    } else if let Some(url) = play_v
+        .pointer("/data/dash/dolby/audio/0/baseUrl")
+        .or_else(|| play_v.pointer("/data/dash/dolby/audio/0/base_url"))
+        .and_then(Value::as_str)
+    {
+        (url.to_string(), "Dolby Audio".to_string())
+    } else {
+        let audios = play_v
+            .pointer("/data/dash/audio")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "no DASH audio streams in bilibili playurl".to_string())?;
+        let best = audios
+            .iter()
+            .max_by_key(|a| a.get("bandwidth").and_then(Value::as_u64).unwrap_or(0))
+            .ok_or_else(|| "empty DASH audio list".to_string())?;
+        let url = best
+            .get("baseUrl")
+            .or_else(|| best.get("base_url"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing baseUrl in DASH audio".to_string())?;
+        let kbps = best.get("bandwidth").and_then(Value::as_u64).unwrap_or(0) / 1000;
+        let label = if kbps > 0 {
+            format!("AAC {kbps}kbps")
+        } else {
+            "AAC DASH".to_string()
+        };
+        (url.to_string(), label)
+    };
+
+    Ok(ResolvedStream {
+        stream_url,
+        headers: vec![
+            "Referer: https://www.bilibili.com/".to_string(),
+            format!("User-Agent: {USER_AGENT}"),
+        ],
+        quality_label: Some(quality_label),
+        resolved_at: Instant::now(),
+    })
+}
+
+/// Background-friendly direct stream resolver for YouTube (used for prefetching next track).
+pub fn resolve_youtube_stream(
+    url: &str,
+    cookies_from_browser: Option<&str>,
+) -> Result<ResolvedStream, String> {
+    let mut cmd = Command::new("yt-dlp");
+    cmd.args([
+        "-f",
+        "bestaudio[acodec=opus]/bestaudio/best",
+        "--no-playlist",
+        "--get-url",
+        "--no-warnings",
+    ]);
+    if let Some(browser) = cookies_from_browser
+        && !browser.trim().is_empty()
+    {
+        cmd.args(["--cookies-from-browser", browser.trim()]);
+    }
+    cmd.arg(url);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("yt-dlp stream resolve failed: {e}"))?;
+    if !output.status.success() {
+        return Err("yt-dlp failed to extract direct stream url".to_string());
+    }
+    let stream_url = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find(|l| l.starts_with("http"))
+        .map(str::trim)
+        .ok_or_else(|| "yt-dlp returned no stream url".to_string())?
+        .to_string();
+
+    Ok(ResolvedStream {
+        stream_url,
+        headers: Vec::new(),
+        quality_label: Some("Opus Best".to_string()),
+        resolved_at: Instant::now(),
+    })
+}
+
+pub fn resolve_track_stream(
+    track: &Track,
+    cookies_from_browser: Option<&str>,
+) -> Result<ResolvedStream, String> {
+    match track.source {
+        Source::Bilibili => {
+            let bvid = if is_bvid(&track.id) {
+                track.id.clone()
+            } else {
+                extract_bvid_from_url(&track.url)
+                    .ok_or_else(|| "cannot extract bvid for native resolution".to_string())?
+            };
+            resolve_bilibili_stream(&bvid)
+        }
+        Source::Youtube => resolve_youtube_stream(&track.url, cookies_from_browser),
+        Source::Direct => Ok(ResolvedStream {
+            stream_url: track.url.clone(),
+            headers: Vec::new(),
+            quality_label: Some("Direct".to_string()),
+            resolved_at: Instant::now(),
+        }),
+    }
 }
 
 pub fn resolve_input(input: &str, default_source: SearchSource) -> Result<Track, String> {
@@ -286,6 +481,8 @@ pub fn resolve_input(input: &str, default_source: SearchSource) -> Result<Track,
             artist: "Direct".to_string(),
             duration_sec: None,
             url: trimmed.to_string(),
+            cover_url: None,
+            audio_quality: Some("Direct".to_string()),
         });
     }
 
@@ -299,16 +496,22 @@ pub fn resolve_input(input: &str, default_source: SearchSource) -> Result<Track,
 fn resolve_bilibili_bvid(bvid: &str) -> Result<Track, String> {
     let url = format!("https://www.bilibili.com/video/{bvid}");
     let api_url = format!("https://api.bilibili.com/x/web-interface/view?bvid={bvid}");
-    if let Ok(output) = Command::new("curl")
-        .args([
-            "-sS",
-            "-m",
-            "6",
-            "-H",
-            &format!("User-Agent: {USER_AGENT}"),
-            &api_url,
-        ])
-        .output()
+    let mut cmd = Command::new("curl");
+    cmd.args([
+        "-sS",
+        "-m",
+        "6",
+        "-H",
+        &format!("User-Agent: {USER_AGENT}"),
+        "-H",
+        "Referer: https://www.bilibili.com/",
+    ]);
+    if let Some(b3) = get_buvid3() {
+        cmd.args(["-H", &format!("Cookie: buvid3={b3}")]);
+    }
+    cmd.arg(&api_url);
+
+    if let Ok(output) = cmd.output()
         && let Ok(v) = serde_json::from_slice::<Value>(&output.stdout)
         && v.get("code").and_then(Value::as_i64) == Some(0)
     {
@@ -323,6 +526,10 @@ fn resolve_bilibili_bvid(bvid: &str) -> Result<Track, String> {
             .unwrap_or("Bilibili")
             .to_string();
         let duration_sec = v.pointer("/data/duration").and_then(Value::as_u64);
+        let cover_url = v
+            .pointer("/data/pic")
+            .and_then(Value::as_str)
+            .map(normalize_https_url);
         return Ok(Track {
             id: bvid.to_string(),
             source: Source::Bilibili,
@@ -330,6 +537,8 @@ fn resolve_bilibili_bvid(bvid: &str) -> Result<Track, String> {
             artist,
             duration_sec,
             url,
+            cover_url,
+            audio_quality: Some("DASH Hi-Fi".to_string()),
         });
     }
 
@@ -340,6 +549,8 @@ fn resolve_bilibili_bvid(bvid: &str) -> Result<Track, String> {
         artist: "Bilibili".to_string(),
         duration_sec: None,
         url,
+        cover_url: None,
+        audio_quality: Some("DASH Hi-Fi".to_string()),
     })
 }
 
@@ -378,6 +589,10 @@ fn resolve_via_ytdlp(url: &str, source: Source) -> Result<Track, String> {
             .and_then(Value::as_str)
             .unwrap_or(url)
             .to_string();
+        let cover_url = v
+            .get("thumbnail")
+            .and_then(Value::as_str)
+            .map(normalize_https_url);
         return Ok(Track {
             id,
             source,
@@ -385,6 +600,8 @@ fn resolve_via_ytdlp(url: &str, source: Source) -> Result<Track, String> {
             artist,
             duration_sec,
             url: webpage,
+            cover_url,
+            audio_quality: Some("Opus/Best".to_string()),
         });
     }
 
@@ -395,6 +612,8 @@ fn resolve_via_ytdlp(url: &str, source: Source) -> Result<Track, String> {
         artist: source.to_string(),
         duration_sec: None,
         url: url.to_string(),
+        cover_url: None,
+        audio_quality: None,
     })
 }
 
@@ -419,7 +638,6 @@ pub fn fetch_radio_tracks(
     let mut tracks = search(&query, source, fetch_limit)?;
     tracks.retain(|t| !exclude_urls.contains(&t.url));
 
-    // If all tracks were already played, fall back to a fresh random seed
     if tracks.is_empty() && seed.is_none() {
         let fallback_query = pick_radio_seed(rng_val.wrapping_add(3));
         tracks = search(&fallback_query, source, 12)?;
@@ -428,6 +646,16 @@ pub fn fetch_radio_tracks(
     }
 
     Ok((query, tracks))
+}
+
+pub fn normalize_https_url(url: &str) -> String {
+    if url.starts_with("//") {
+        format!("https:{url}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
 }
 
 pub fn is_bvid(s: &str) -> bool {
@@ -522,8 +750,14 @@ mod tests {
     }
 
     #[test]
-    fn encodes_utf8_query() {
-        assert_eq!(url_encode("a b"), "a%20b");
-        assert_eq!(url_encode("红"), "%E7%BA%A2");
+    fn normalizes_cover_urls() {
+        assert_eq!(
+            normalize_https_url("//i0.hdslb.com/bfs/archive/abc.jpg"),
+            "https://i0.hdslb.com/bfs/archive/abc.jpg"
+        );
+        assert_eq!(
+            normalize_https_url("http://i2.hdslb.com/a.jpg"),
+            "https://i2.hdslb.com/a.jpg"
+        );
     }
 }

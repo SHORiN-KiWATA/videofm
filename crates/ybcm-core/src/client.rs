@@ -4,6 +4,7 @@ use std::env;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -33,9 +34,23 @@ pub fn send_request(
     send_once(paths, req)
 }
 
+fn find_ybcm_binary() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate current exe: {e}"))?;
+    if exe.file_name().and_then(|s| s.to_str()) == Some("ybcm") {
+        return Ok(exe);
+    }
+    if let Some(dir) = exe.parent() {
+        let sibling = dir.join("ybcm");
+        if sibling.exists() {
+            return Ok(sibling);
+        }
+    }
+    Ok(PathBuf::from("ybcm"))
+}
+
 pub fn spawn_daemon(paths: &AppPaths) -> Result<(), String> {
     paths.ensure_dirs()?;
-    let exe = env::current_exe().map_err(|e| format!("failed to locate ybcm binary: {e}"))?;
+    let exe = find_ybcm_binary()?;
 
     let mut cmd = Command::new(exe);
     cmd.arg("__daemon")
@@ -43,7 +58,6 @@ pub fn spawn_daemon(paths: &AppPaths) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    // Detach daemon into its own session so it outlives the short-lived CLI process
     unsafe {
         cmd.pre_exec(|| {
             let _ = setsid();
@@ -65,7 +79,7 @@ pub fn spawn_daemon(paths: &AppPaths) -> Result<(), String> {
     Err("timed out waiting for ybcm daemon to start".to_string())
 }
 
-fn send_once(paths: &AppPaths, req: &DaemonRequest) -> Result<DaemonResponse, String> {
+pub fn send_once(paths: &AppPaths, req: &DaemonRequest) -> Result<DaemonResponse, String> {
     let mut stream = UnixStream::connect(paths.daemon_socket())
         .map_err(|e| format!("cannot connect to daemon: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));

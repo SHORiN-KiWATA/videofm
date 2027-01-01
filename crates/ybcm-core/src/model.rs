@@ -61,6 +61,26 @@ pub enum PlayMode {
     Shuffle,
 }
 
+impl PlayMode {
+    pub fn next_cycle(self) -> Self {
+        match self {
+            PlayMode::Sequential => PlayMode::Loop,
+            PlayMode::Loop => PlayMode::Single,
+            PlayMode::Single => PlayMode::Shuffle,
+            PlayMode::Shuffle => PlayMode::Sequential,
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            PlayMode::Sequential => "顺序",
+            PlayMode::Loop => "循环",
+            PlayMode::Single => "单曲",
+            PlayMode::Shuffle => "随机",
+        }
+    }
+}
+
 impl FromStr for PlayMode {
     type Err = String;
 
@@ -96,6 +116,10 @@ pub struct Track {
     pub artist: String,
     pub duration_sec: Option<u64>,
     pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_quality: Option<String>,
 }
 
 impl Track {
@@ -145,6 +169,13 @@ impl fmt::Display for PlaybackState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionEvent {
+    pub revision: u64,
+    pub timestamp_ms: u64,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub state: PlaybackState,
@@ -158,6 +189,12 @@ pub struct StatusSnapshot {
     pub queue_len: usize,
     pub daemon_pid: u32,
     pub mpv_pid: Option<u32>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_action: Option<ActionEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_quality: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -172,6 +209,7 @@ pub struct AppConfig {
 pub enum DaemonRequest {
     Ping,
     Status,
+    FullState,
     Play {
         track: Option<Track>,
         index: Option<usize>,

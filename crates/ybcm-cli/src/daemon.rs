@@ -1,19 +1,23 @@
-use crate::model::{
-    AppConfig, DaemonRequest, DaemonResponse, PlayMode, PlaybackState, RadioState, SearchSource,
-    StatusSnapshot, Track,
-};
 use crate::mpv::MpvProcess;
-use crate::paths::AppPaths;
-use crate::provider;
+use crate::provider::{self, ResolvedStream};
 use crate::queue::QueueState;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ybcm_core::model::{
+    ActionEvent, AppConfig, DaemonRequest, DaemonResponse, PlayMode, PlaybackState, RadioState,
+    SearchSource, Source, StatusSnapshot, Track,
+};
+use ybcm_core::paths::AppPaths;
+
+const STREAM_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
+const STREAM_CACHE_MAX: usize = 32;
 
 struct DaemonCore {
     paths: AppPaths,
@@ -22,6 +26,11 @@ struct DaemonCore {
     mpv: Option<MpvProcess>,
     loading: bool,
     consecutive_errors: u32,
+    revision: u64,
+    last_action: Option<ActionEvent>,
+    stream_quality: Option<String>,
+    stream_cache: HashMap<String, ResolvedStream>,
+    prefetching_url: Arc<Mutex<Option<String>>>,
     refill_in_progress: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
 }
@@ -47,9 +56,27 @@ impl DaemonCore {
             mpv: None,
             loading: false,
             consecutive_errors: 0,
+            revision: 1,
+            last_action: None,
+            stream_quality: None,
+            stream_cache: HashMap::new(),
+            prefetching_url: Arc::new(Mutex::new(None)),
             refill_in_progress: Arc::new(AtomicBool::new(false)),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn record_action(&mut self, summary: impl Into<String>) {
+        self.revision = self.revision.saturating_add(1);
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        self.last_action = Some(ActionEvent {
+            revision: self.revision,
+            timestamp_ms,
+            summary: summary.into(),
+        });
     }
 
     fn save_state(&self) {
@@ -60,6 +87,33 @@ impl DaemonCore {
         {
             let _ = fs::rename(&tmp, &target);
         }
+    }
+
+    fn prune_stream_cache(&mut self) {
+        self.stream_cache
+            .retain(|_, v| v.resolved_at.elapsed() < STREAM_CACHE_TTL);
+        while self.stream_cache.len() > STREAM_CACHE_MAX {
+            if let Some(oldest_key) = self
+                .stream_cache
+                .iter()
+                .min_by_key(|(_, v)| v.resolved_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.stream_cache.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn get_cached_stream(&mut self, track_url: &str) -> Option<ResolvedStream> {
+        self.prune_stream_cache();
+        self.stream_cache.get(track_url).cloned()
+    }
+
+    fn put_cached_stream(&mut self, track_url: String, resolved: ResolvedStream) {
+        self.stream_cache.insert(track_url, resolved);
+        self.prune_stream_cache();
     }
 
     fn ensure_mpv(&mut self, core_arc: &Arc<Mutex<DaemonCore>>) -> Result<(), String> {
@@ -90,12 +144,79 @@ impl DaemonCore {
             .cloned()
             .ok_or_else(|| "no track selected in queue".to_string())?;
         self.ensure_mpv(core_arc)?;
+
+        // 1. Check in-memory TTL stream cache first (sub-second instant start!)
+        let resolved = if let Some(cached) = self.get_cached_stream(&track.url) {
+            Some(cached)
+        } else if track.source == Source::Bilibili {
+            // 2. Native Bilibili DASH playurl (~200-300ms, bypasses yt-dlp)
+            match provider::resolve_track_stream(
+                &track,
+                self.config.cookies_from_browser.as_deref(),
+            ) {
+                Ok(res) => {
+                    self.put_cached_stream(track.url.clone(), res.clone());
+                    Some(res)
+                }
+                Err(_) => None,
+            }
+        } else {
+            // 3. Uncached YouTube: let mpv's built-in ytdl_hook resolve directly (avoids double yt-dlp)
+            None
+        };
+
         if let Some(mpv) = self.mpv.as_mut() {
-            mpv.load_url(&track.url)?;
+            if let Some(ref res) = resolved {
+                mpv.load_url(&res.stream_url, &res.headers)?;
+                self.stream_quality = res
+                    .quality_label
+                    .clone()
+                    .or_else(|| track.audio_quality.clone());
+            } else {
+                mpv.load_url(&track.url, &[])?;
+                self.stream_quality = track.audio_quality.clone();
+            }
             self.loading = true;
         }
+
         self.save_state();
+        self.maybe_prefetch_next(core_arc);
         Ok(track)
+    }
+
+    fn maybe_prefetch_next(&mut self, core_arc: &Arc<Mutex<DaemonCore>>) {
+        let Some(next_track) = self.queue.peek_next_track().cloned() else {
+            return;
+        };
+        if self.get_cached_stream(&next_track.url).is_some() {
+            return;
+        }
+        if let Ok(mut guard) = self.prefetching_url.lock() {
+            if guard.as_deref() == Some(next_track.url.as_str()) {
+                return;
+            }
+            *guard = Some(next_track.url.clone());
+        } else {
+            return;
+        }
+
+        let cookies = self.config.cookies_from_browser.clone();
+        let core_clone = Arc::clone(core_arc);
+        let prefetch_slot = Arc::clone(&self.prefetching_url);
+
+        thread::spawn(move || {
+            let resolved = provider::resolve_track_stream(&next_track, cookies.as_deref());
+            if let Ok(res) = resolved
+                && let Ok(mut core) = core_clone.lock()
+            {
+                core.put_cached_stream(next_track.url.clone(), res);
+            }
+            if let Ok(mut guard) = prefetch_slot.lock()
+                && guard.as_deref() == Some(next_track.url.as_str())
+            {
+                *guard = None;
+            }
+        });
     }
 
     fn snapshot(&mut self) -> StatusSnapshot {
@@ -146,6 +267,9 @@ impl DaemonCore {
             queue_len: self.queue.tracks.len(),
             daemon_pid: std::process::id(),
             mpv_pid,
+            revision: self.revision,
+            last_action: self.last_action.clone(),
+            stream_quality: self.stream_quality.clone(),
         }
     }
 
@@ -179,9 +303,12 @@ impl DaemonCore {
                 && core.queue.radio.enabled
                 && !tracks.is_empty()
             {
+                let count = tracks.len();
                 core.queue.shuffle_slice(&mut tracks);
                 core.queue.add_tracks(tracks, false);
+                core.record_action(format!("电台自动续播 +{count} 首"));
                 core.save_state();
+                core.maybe_prefetch_next(&core_clone);
             }
             flag.store(false, Ordering::SeqCst);
         });
@@ -226,6 +353,7 @@ fn spawn_mpv_event_listener(
                                 if reason == "error" {
                                     core.consecutive_errors += 1;
                                     if core.consecutive_errors >= 3 {
+                                        core.record_action("连续播放失败，已停止自动切歌");
                                         core.save_state();
                                         continue;
                                     }
@@ -234,7 +362,9 @@ fn spawn_mpv_event_listener(
                                 }
                                 let next_idx = core.queue.advance_next(true);
                                 if next_idx.is_some() {
-                                    let _ = core.play_current(&core_arc);
+                                    if let Ok(playing) = core.play_current(&core_arc) {
+                                        core.record_action(format!("自动切歌: {}", playing.title));
+                                    }
                                     core.maybe_trigger_radio_refill(&core_arc);
                                 } else {
                                     core.save_state();
@@ -253,7 +383,6 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), String> {
     paths.ensure_dirs()?;
     let sock_path = paths.daemon_socket();
 
-    // If an active daemon is already listening, do not start a second one
     if sock_path.exists() {
         if UnixStream::connect(&sock_path).is_ok() {
             return Ok(());
@@ -289,7 +418,6 @@ pub fn run_daemon(paths: AppPaths) -> Result<(), String> {
         }
     }
 
-    // Clean teardown
     if let Ok(mut g) = core.lock() {
         if let Some(mut mpv) = g.mpv.take() {
             mpv.shutdown();
@@ -338,12 +466,24 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "status")
         }
+        DaemonRequest::FullState => {
+            let snap = core.snapshot();
+            DaemonResponse {
+                ok: true,
+                message: Some("full_state".to_string()),
+                error: None,
+                status: Some(snap),
+                queue: Some(core.queue.tracks.clone()),
+                current_index: core.queue.current_index,
+            }
+        }
         DaemonRequest::Play { track, index } => {
             core.consecutive_errors = 0;
             if let Some(t) = track {
                 core.queue.insert_and_select(t);
                 match core.play_current(core_arc) {
                     Ok(playing) => {
+                        core.record_action(format!("播放: {}", playing.title));
                         core.maybe_trigger_radio_refill(core_arc);
                         let snap = core.snapshot();
                         DaemonResponse::ok_status(snap, format!("playing: {}", playing.title))
@@ -356,6 +496,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 }
                 match core.play_current(core_arc) {
                     Ok(playing) => {
+                        core.record_action(format!("切至 #{}: {}", idx + 1, playing.title));
                         core.maybe_trigger_radio_refill(core_arc);
                         let snap = core.snapshot();
                         DaemonResponse::ok_status(snap, format!("playing: {}", playing.title))
@@ -363,7 +504,6 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                     Err(e) => DaemonResponse::err(e),
                 }
             } else {
-                // Resume if paused in mpv, else play current or first track
                 if let Some(mpv) = core.mpv.as_mut()
                     && mpv.is_alive()
                     && !mpv.get_idle_active().unwrap_or(true)
@@ -371,6 +511,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                     if let Err(e) = mpv.set_pause(false) {
                         return DaemonResponse::err(e);
                     }
+                    core.record_action("继续播放");
                     let snap = core.snapshot();
                     return DaemonResponse::ok_status(snap, "resumed");
                 }
@@ -379,6 +520,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 }
                 match core.play_current(core_arc) {
                     Ok(playing) => {
+                        core.record_action(format!("播放: {}", playing.title));
                         let snap = core.snapshot();
                         DaemonResponse::ok_status(snap, format!("playing: {}", playing.title))
                     }
@@ -391,13 +533,16 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 return DaemonResponse::err("no tracks to add");
             }
             let count = core.queue.add_tracks(tracks, play_next);
-            core.save_state();
-            let snap = core.snapshot();
             let msg = if play_next {
+                core.record_action(format!("插播 +{count} 首曲目"));
                 format!("inserted {count} track(s) next in queue")
             } else {
+                core.record_action(format!("入队 +{count} 首曲目"));
                 format!("added {count} track(s) to queue")
             };
+            core.save_state();
+            core.maybe_prefetch_next(core_arc);
+            let snap = core.snapshot();
             DaemonResponse::ok_status(snap, msg)
         }
         DaemonRequest::Pause => {
@@ -407,6 +552,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             if let Err(e) = mpv.set_pause(true) {
                 return DaemonResponse::err(e);
             }
+            core.record_action("已暂停");
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "paused")
         }
@@ -417,6 +563,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             if let Err(e) = mpv.set_pause(false) {
                 return DaemonResponse::err(e);
             }
+            core.record_action("继续播放");
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "resumed")
         }
@@ -429,8 +576,14 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 if let Err(e) = mpv.set_pause(!paused) {
                     return DaemonResponse::err(e);
                 }
+                let msg = if !paused {
+                    core.record_action("已暂停");
+                    "paused"
+                } else {
+                    core.record_action("继续播放");
+                    "resumed"
+                };
                 let snap = core.snapshot();
-                let msg = if !paused { "paused" } else { "resumed" };
                 return DaemonResponse::ok_status(snap, msg);
             }
             if core.queue.current_index.is_none() && !core.queue.tracks.is_empty() {
@@ -438,6 +591,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             }
             match core.play_current(core_arc) {
                 Ok(playing) => {
+                    core.record_action(format!("播放: {}", playing.title));
                     let snap = core.snapshot();
                     DaemonResponse::ok_status(snap, format!("playing: {}", playing.title))
                 }
@@ -449,6 +603,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             if let Some(mpv) = core.mpv.as_mut() {
                 let _ = mpv.stop();
             }
+            core.record_action("已停止");
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "stopped")
         }
@@ -459,6 +614,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             }
             match core.play_current(core_arc) {
                 Ok(playing) => {
+                    core.record_action(format!("下一首: {}", playing.title));
                     core.maybe_trigger_radio_refill(core_arc);
                     let snap = core.snapshot();
                     DaemonResponse::ok_status(snap, format!("next: {}", playing.title))
@@ -473,6 +629,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             }
             match core.play_current(core_arc) {
                 Ok(playing) => {
+                    core.record_action(format!("上一首: {}", playing.title));
                     let snap = core.snapshot();
                     DaemonResponse::ok_status(snap, format!("prev: {}", playing.title))
                 }
@@ -485,6 +642,11 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             };
             if let Err(e) = mpv.seek(target, relative) {
                 return DaemonResponse::err(e);
+            }
+            if relative {
+                core.record_action(format!("跳转 {:+.0}s", target));
+            } else {
+                core.record_action(format!("跳转至 {:.0}s", target.max(0.0)));
             }
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "seeked")
@@ -500,6 +662,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 if let Some(mpv) = core.mpv.as_mut() {
                     let _ = mpv.set_volume(new_vol);
                 }
+                core.record_action(format!("音量: {new_vol}%"));
                 core.save_state();
             }
             let vol = core.queue.volume;
@@ -509,6 +672,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
         DaemonRequest::Mode { mode } => {
             if let Some(m) = mode {
                 core.queue.mode = m;
+                core.record_action(format!("播放模式: {}", m.label_zh()));
                 core.save_state();
             }
             let m = core.queue.mode;
@@ -535,6 +699,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                         let _ = mpv.stop();
                     }
                 }
+                core.record_action(format!("移除曲目: {}", removed.title));
                 core.save_state();
                 let snap = core.snapshot();
                 DaemonResponse::ok_status(snap, format!("removed: {}", removed.title))
@@ -543,6 +708,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
         },
         DaemonRequest::QueueMove { from, to } => match core.queue.move_track(from, to) {
             Ok(()) => {
+                core.record_action(format!("移动曲目 #{} → #{}", from + 1, to + 1));
                 core.save_state();
                 let snap = core.snapshot();
                 DaemonResponse::ok_status(snap, format!("moved track {} to {}", from + 1, to + 1))
@@ -555,6 +721,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             if let Some(mpv) = core.mpv.as_mut() {
                 let _ = mpv.stop();
             }
+            core.record_action("已清空候选列表");
             core.save_state();
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "queue cleared")
@@ -567,6 +734,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
             if tracks.is_empty() {
                 return DaemonResponse::err("radio found no tracks to play");
             }
+            core.consecutive_errors = 0;
             core.queue.shuffle_slice(&mut tracks);
             core.queue.clear();
             core.queue.radio = RadioState {
@@ -574,13 +742,13 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
                 seed: seed.clone(),
                 source: Some(source),
             };
-            // In radio mode, keep sequential over our shuffled pool (auto-refill appends more)
-            // unless user explicitly switches mode later.
             core.queue.mode = PlayMode::Sequential;
             core.queue.add_tracks(tracks, false);
             let _ = core.queue.select_index(0);
             match core.play_current(core_arc) {
                 Ok(playing) => {
+                    let label = seed.as_deref().unwrap_or("随机频道");
+                    core.record_action(format!("随机电台: {label}"));
                     core.maybe_trigger_radio_refill(core_arc);
                     let snap = core.snapshot();
                     DaemonResponse::ok_status(snap, format!("radio started: {}", playing.title))
@@ -590,6 +758,7 @@ fn dispatch_request(req: DaemonRequest, core_arc: &Arc<Mutex<DaemonCore>>) -> Da
         }
         DaemonRequest::RadioStop => {
             core.queue.radio.enabled = false;
+            core.record_action("已关闭随机电台");
             core.save_state();
             let snap = core.snapshot();
             DaemonResponse::ok_status(snap, "radio auto-refill disabled")

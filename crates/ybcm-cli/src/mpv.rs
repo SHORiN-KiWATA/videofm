@@ -31,10 +31,13 @@ impl MpvProcess {
             "--force-window=no",
             "--no-terminal",
             "--ytdl=yes",
-            "--ytdl-format=bestaudio/best",
+            "--ytdl-format=bestaudio[acodec=opus]/bestaudio/best",
             "--cache=yes",
+            "--cache-on-disk=no",
             "--demuxer-max-bytes=32MiB",
             "--demuxer-max-back-bytes=8MiB",
+            "--audio-pitch-correction=yes",
+            "--replaygain=no",
             &format!("--volume={}", initial_volume.clamp(0, 150)),
             &format!("--input-ipc-server={}", socket_path.display()),
         ]);
@@ -137,8 +140,33 @@ impl MpvProcess {
         }
     }
 
-    pub fn load_url(&mut self, url: &str) -> Result<(), String> {
+    pub fn load_url(&mut self, url: &str, headers: &[String]) -> Result<(), String> {
         let _ = self.set_pause(false);
+        let mut referrer = "";
+        let mut user_agent = "";
+        let mut extra_headers: Vec<&str> = Vec::new();
+        for h in headers {
+            if let Some(v) = h
+                .strip_prefix("Referer:")
+                .or_else(|| h.strip_prefix("referer:"))
+            {
+                referrer = v.trim();
+            } else if let Some(v) = h
+                .strip_prefix("User-Agent:")
+                .or_else(|| h.strip_prefix("user-agent:"))
+            {
+                user_agent = v.trim();
+            } else {
+                extra_headers.push(h.as_str());
+            }
+        }
+        let _ = self.send_command(json!(["set_property", "referrer", referrer]));
+        if !user_agent.is_empty() {
+            let _ = self.send_command(json!(["set_property", "user-agent", user_agent]));
+        }
+        if !extra_headers.is_empty() {
+            let _ = self.send_command(json!(["set_property", "http-header-fields", extra_headers]));
+        }
         self.send_command(json!(["loadfile", url, "replace"]))?;
         Ok(())
     }

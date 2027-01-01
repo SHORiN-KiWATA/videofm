@@ -1,23 +1,27 @@
-mod client;
 mod daemon;
 mod guide;
-mod model;
 mod mpv;
-mod paths;
 mod provider;
 mod queue;
 
-use model::{
-    DaemonRequest, DaemonResponse, PlayMode, SearchSource, StatusSnapshot, Track, format_seconds,
-};
-use paths::AppPaths;
 use serde_json::json;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
-use std::process::ExitCode;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, ExitCode, Stdio};
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
+use ybcm_core::client;
+use ybcm_core::model::{
+    DaemonRequest, DaemonResponse, PlayMode, SearchSource, StatusSnapshot, Track, format_seconds,
+};
+use ybcm_core::paths::AppPaths;
+
+unsafe extern "C" {
+    fn setsid() -> i32;
+}
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,6 +32,7 @@ USAGE:
 
 COMMANDS:
   guide                         Print built-in AI Agent skill guide (also: --guide)
+  ui | gui                      Launch the Vinyl Record-Radio Wayland GUI (ybcm-gui)
   search <query>                Search YouTube and/or Bilibili [--source yt|bili|all] [--limit N]
   play [query|url|bvid]         Play/resume [--source yt|bili] [--index N] [--from-search N]
   add <query|url|bvid>          Add to queue [--source yt|bili] [--next] [--from-search N[,M]]
@@ -124,6 +129,7 @@ fn run_command(paths: &AppPaths, args: &[String], json_mode: bool) -> Result<(),
     let rest = &args[1..];
 
     match cmd {
+        "ui" | "gui" => cmd_ui(json_mode),
         "search" => cmd_search(paths, rest, json_mode),
         "play" => cmd_play(paths, rest, json_mode),
         "add" => cmd_add(paths, rest, json_mode),
@@ -144,6 +150,38 @@ fn run_command(paths: &AppPaths, args: &[String], json_mode: bool) -> Result<(),
             "unknown command '{cmd}'. Run `ybcm --help` or `ybcm guide`."
         )),
     }
+}
+
+fn cmd_ui(json_mode: bool) -> Result<(), String> {
+    let gui_bin = env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("ybcm-gui")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("ybcm-gui"));
+
+    let mut cmd = Command::new(&gui_bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setsid();
+            Ok(())
+        });
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to launch ybcm-gui ({:?}): {e}", gui_bin))?;
+
+    if json_mode {
+        println!(
+            "{}",
+            json!({ "ok": true, "message": "ybcm-gui launched", "pid": child.id() })
+        );
+    } else {
+        println!("Launched ybcm-gui (pid {}).", child.id());
+    }
+    Ok(())
 }
 
 fn cmd_search(paths: &AppPaths, args: &[String], json_mode: bool) -> Result<(), String> {
@@ -631,10 +669,22 @@ fn print_status_summary(st: &StatusSnapshot) {
             .current_index
             .map(|i| format!("{}/{}", i + 1, st.queue_len))
             .unwrap_or_else(|| format!("-/{}", st.queue_len));
-        println!(
-            "[{}] ({idx_str}) [{}] {} — {} ({pos}/{dur})",
-            st.state, t.source, t.title, t.artist
-        );
+        let qual = st
+            .stream_quality
+            .as_deref()
+            .or(t.audio_quality.as_deref())
+            .unwrap_or("");
+        if qual.is_empty() {
+            println!(
+                "[{}] ({idx_str}) [{}] {} — {} ({pos}/{dur})",
+                st.state, t.source, t.title, t.artist
+            );
+        } else {
+            println!(
+                "[{}] ({idx_str}) [{} · {qual}] {} — {} ({pos}/{dur})",
+                st.state, t.source, t.title, t.artist
+            );
+        }
     } else {
         println!("[{}] No active track (queue: {})", st.state, st.queue_len);
     }
@@ -658,7 +708,10 @@ fn save_search_cache(paths: &AppPaths, tracks: &[Track]) {
     if paths.ensure_dirs().is_ok()
         && let Ok(json) = serde_json::to_string_pretty(tracks)
     {
-        let _ = fs::write(paths.search_cache_file(), json);
+        let tmp = paths.search_cache_file().with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, paths.search_cache_file());
+        }
     }
 }
 
