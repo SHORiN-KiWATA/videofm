@@ -7,6 +7,9 @@ use crate::{Error, Stream};
 
 const PAGE_SIZE: u32 = 20;
 
+/// 直链常因缺少 YouTube 的验证令牌而返回 403，HLS 不需要，所以优先用它。
+const FORMAT: &str = "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=480]/bestaudio/best";
+
 pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
     let end = page.max(1) * PAGE_SIZE;
     let data = run(&[
@@ -25,7 +28,7 @@ pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
 }
 
 pub fn resolve(track: &Track) -> Result<Stream, Error> {
-    let data = run(&["--no-playlist", "-f", "bestaudio/best", "--", &track.url])?;
+    let data = run(&["--no-playlist", "-f", FORMAT, "--", &track.url])?;
     let url = data["url"]
         .as_str()
         .ok_or_else(|| bad("没有取得音频地址"))?;
@@ -38,6 +41,13 @@ pub fn resolve(track: &Track) -> Result<Stream, Error> {
     let codec = match codec {
         "opus" => "Opus",
         "mp4a" => "AAC",
+        // HLS 的音频流不标编码，实际都是 AAC
+        _ if data["protocol"]
+            .as_str()
+            .is_some_and(|p| p.starts_with("m3u8")) =>
+        {
+            "AAC"
+        }
         _ => "音频",
     };
     Ok(Stream {

@@ -245,7 +245,10 @@ fn parse_event(name: &str, message: &Value) -> Option<Event> {
             match message["reason"].as_str()? {
                 "eof" => Some(Event::Finished(entry)),
                 "error" => {
-                    let reason = message["file_error"].as_str().unwrap_or("无法播放");
+                    let reason = match message["file_error"].as_str() {
+                        Some("loading failed") | None => "音频加载失败",
+                        Some(reason) => reason,
+                    };
                     Some(Event::Failed(entry, reason.to_owned()))
                 }
                 // 主动换歌或停止，不用通知
