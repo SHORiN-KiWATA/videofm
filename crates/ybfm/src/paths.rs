@@ -1,0 +1,51 @@
+//! 各类文件放在哪里。
+
+use std::env;
+use std::io;
+use std::path::PathBuf;
+
+pub struct Paths {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    pub runtime: PathBuf,
+}
+
+impl Paths {
+    pub fn new() -> io::Result<Self> {
+        let config = base("XDG_CONFIG_HOME", ".config")?;
+        let data = base("XDG_DATA_HOME", ".local/share")?;
+        let runtime = match absolute("XDG_RUNTIME_DIR") {
+            Some(dir) => dir,
+            None => base("XDG_STATE_HOME", ".local/state")?,
+        };
+        Ok(Self {
+            config: config.join("ybfm"),
+            data: data.join("ybfm"),
+            runtime: runtime.join("ybfm"),
+        })
+    }
+
+    pub fn socket(&self) -> PathBuf {
+        self.runtime.join("daemon.sock")
+    }
+
+    pub fn lock(&self) -> PathBuf {
+        self.runtime.join("daemon.lock")
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.runtime.join("daemon.log")
+    }
+}
+
+fn absolute(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+fn base(name: &str, fallback: &str) -> io::Result<PathBuf> {
+    absolute(name)
+        .or_else(|| env::home_dir().map(|home| home.join(fallback)))
+        .ok_or_else(|| io::Error::other("找不到用户目录"))
+}
