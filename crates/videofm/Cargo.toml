@@ -1,0 +1,19 @@
+[package]
+name = "videofm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+qrcode = { version = "0.15", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+videofm-core.workspace = true
+videofm-daemon = { path = "../videofm-daemon" }
+videofm-gui = { path = "../videofm-gui" }
+videofm-ipc = { path = "../videofm-ipc" }
+videofm-player = { path = "../videofm-player" }
+videofm-source = { path = "../videofm-source" }
+
+[target.'cfg(target_env = "gnu")'.dependencies]
+libc = "0.2"

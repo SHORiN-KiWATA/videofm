@@ -1,0 +1,14 @@
+[package]
+name = "videofm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fastrand = "2"
+serde.workspace = true
+serde_json.workspace = true
+videofm-core.workspace = true
+videofm-player = { path = "../videofm-player" }
+videofm-video = { path = "../videofm-video" }
+videofm-source = { path = "../videofm-source" }

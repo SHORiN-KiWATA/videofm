@@ -10,7 +10,7 @@ license = "MIT"
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ybfm-core = { path = "crates/ybfm-core" }
+videofm-core = { path = "crates/videofm-core" }
 
 [profile.dev.package."*"]
 opt-level = 2

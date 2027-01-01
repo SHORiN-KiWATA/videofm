@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=videofm
+Name[zh_CN]=听视频不啦
+Comment=Listen to Bilibili and YouTube videos
+Comment[zh_CN]=听 Bilibili 和 YouTube 视频的声音
+Exec=videofm gui
+Icon=videofm
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=music;radio;fm;bilibili;youtube;音乐;视频;
+StartupWMClass=videofm

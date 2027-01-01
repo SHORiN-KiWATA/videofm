@@ -3425,6 +3425,98 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "videofm"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "qrcode",
+ "serde",
+ "serde_json",
+ "videofm-core",
+ "videofm-daemon",
+ "videofm-gui",
+ "videofm-ipc",
+ "videofm-player",
+ "videofm-source",
+]
+
+[[package]]
+name = "videofm-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "videofm-daemon"
+version = "0.1.0"
+dependencies = [
+ "fastrand",
+ "serde",
+ "serde_json",
+ "videofm-core",
+ "videofm-player",
+ "videofm-source",
+ "videofm-video",
+]
+
+[[package]]
+name = "videofm-gui"
+version = "0.1.0"
+dependencies = [
+ "cpui",
+ "cpui-desktop",
+ "cpui-test",
+ "notify",
+ "qrcode",
+ "serde_json",
+ "ureq",
+ "videofm-core",
+ "videofm-ipc",
+]
+
+[[package]]
+name = "videofm-ipc"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "videofm-core",
+]
+
+[[package]]
+name = "videofm-player"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "futures",
+ "pulseaudio",
+ "realfft",
+ "symphonia",
+ "symphonia-adapter-fdk-aac",
+ "ureq",
+]
+
+[[package]]
+name = "videofm-source"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "serde_json",
+ "ureq",
+ "videofm-core",
+]
+
+[[package]]
+name = "videofm-video"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "videofm-core",
+ "videofm-source",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4010,98 +4102,6 @@ name = "xxhash-rust"
 version = "0.8.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
-
-[[package]]
-name = "ybfm"
-version = "0.1.0"
-dependencies = [
- "libc",
- "qrcode",
- "serde",
- "serde_json",
- "ybfm-core",
- "ybfm-daemon",
- "ybfm-gui",
- "ybfm-ipc",
- "ybfm-player",
- "ybfm-source",
-]
-
-[[package]]
-name = "ybfm-core"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "ybfm-daemon"
-version = "0.1.0"
-dependencies = [
- "fastrand",
- "serde",
- "serde_json",
- "ybfm-core",
- "ybfm-player",
- "ybfm-source",
- "ybfm-video",
-]
-
-[[package]]
-name = "ybfm-gui"
-version = "0.1.0"
-dependencies = [
- "cpui",
- "cpui-desktop",
- "cpui-test",
- "notify",
- "qrcode",
- "serde_json",
- "ureq",
- "ybfm-core",
- "ybfm-ipc",
-]
-
-[[package]]
-name = "ybfm-ipc"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "ybfm-core",
-]
-
-[[package]]
-name = "ybfm-player"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "futures",
- "pulseaudio",
- "realfft",
- "symphonia",
- "symphonia-adapter-fdk-aac",
- "ureq",
-]
-
-[[package]]
-name = "ybfm-source"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde_json",
- "ureq",
- "ybfm-core",
-]
-
-[[package]]
-name = "ybfm-video"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "ybfm-core",
- "ybfm-source",
-]
 
 [[package]]
 name = "yeslogic-fontconfig-sys"

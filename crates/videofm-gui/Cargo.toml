@@ -1,0 +1,18 @@
+[package]
+name = "videofm-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cpui = { version = "0.5.0", features = ["jpeg", "png", "webp"] }
+cpui-desktop = "0.5.0"
+notify = "9"
+qrcode = { version = "0.15", default-features = false }
+ureq = "3"
+videofm-core.workspace = true
+videofm-ipc = { path = "../videofm-ipc" }
+
+[dev-dependencies]
+cpui-test = "0.5.0"
+serde_json.workspace = true
