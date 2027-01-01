@@ -29,6 +29,8 @@ pub struct Stream {
     pub description: String,
     /// 播放量，取不到时为 `None`。
     pub views: Option<u64>,
+    /// 发布时间，Unix 秒。
+    pub published: Option<i64>,
     /// 各集的标题，只有一集时为空。
     pub parts: Vec<String>,
 }

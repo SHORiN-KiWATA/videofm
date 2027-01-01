@@ -1149,6 +1149,7 @@ impl Engine {
                 let details = Details {
                     quality: stream.quality.clone(),
                     views: stream.views,
+                    published: stream.published,
                     description: stream.description.clone(),
                 };
                 self.details.insert(id.clone(), details.clone());

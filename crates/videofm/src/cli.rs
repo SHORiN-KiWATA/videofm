@@ -12,7 +12,7 @@ use videofm_core::files;
 use videofm_core::protocol::{
     DownloadState, LoginPhase, Mode, Playback, Request, Response, Status, TrackId, display,
 };
-use videofm_core::{EndBehavior, FavMode, Settings, Sort, Source, Track, format_time};
+use videofm_core::{EndBehavior, FavMode, Settings, Sort, Source, Track, format_date, format_time};
 use videofm_ipc::Connection;
 
 use crate::paths::Paths;
@@ -719,6 +719,7 @@ impl Cli {
             Response::Error(e) => return Err(Failure::Failed(e)),
             _ => return Err(Failure::Failed("后台返回了无效数据".into())),
         };
+        let published = details.published.and_then(format_date);
         if self.json {
             return self.print_json(&json!({
                 "title": track.title,
@@ -726,6 +727,7 @@ impl Cli {
                 "source": track.source,
                 "duration": track.duration,
                 "views": details.views,
+                "published": published,
                 "quality": details.quality,
                 "url": track.url,
                 "description": details.description,
@@ -733,14 +735,17 @@ impl Cli {
         }
         let views = details.views.map(|n| format!(" · {n} 次播放"));
         let views = views.unwrap_or_default();
+        let published = published.map(|date| format!(" · {date} 发布"));
+        let published = published.unwrap_or_default();
         print(&format!(
-            "{}\n{} · {} · {} · {}{}\n{}\n\n{}\n",
+            "{}\n{} · {} · {} · {}{}{}\n{}\n\n{}\n",
             track.title,
             track.artist,
             track.source.label(),
             format_time(track.duration),
             details.quality,
             views,
+            published,
             track.url,
             if details.description.is_empty() {
                 "暂无视频简介"

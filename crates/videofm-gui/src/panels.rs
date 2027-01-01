@@ -9,7 +9,7 @@ use cpui::{
 use videofm_core::protocol::{Mode, Request, TrackId};
 use videofm_core::{
     Appearance, Danmaku, EndBehavior, FavMode, FavScope, Favorite, Level, Sort, Source, Track,
-    format_time,
+    format_date, format_time,
 };
 
 use crate::covers::{Cover, Size};
@@ -376,6 +376,12 @@ impl Gui {
             Some(Err(_)) => "未知".into(),
             None => "正在加载…".into(),
         };
+        let published = match self.details.get(&id) {
+            Some(Ok(d)) => d.published.and_then(format_date),
+            Some(Err(_)) => None,
+            None => Some("正在加载…".into()),
+        };
+        let published = published.unwrap_or_else(|| "未知".into());
         let (quality, description) = match self.details.get(&id) {
             Some(Ok(d)) if d.description.is_empty() => (d.quality.clone(), "暂无简介".into()),
             Some(Ok(d)) => (d.quality.clone(), d.description.clone()),
@@ -412,6 +418,7 @@ impl Gui {
                     };
                     row.show(ui, author, &track.artist);
                     row.show(ui, "音源", track.source.label());
+                    row.show(ui, "发布时间", &published);
                     row.show(ui, "播放量", &views);
                     row.show(ui, "音质", &quality);
                     row.show(ui, "时长", format_time(track.duration));
@@ -463,7 +470,8 @@ impl Gui {
             });
         let list = ui.list(played.len()).estimated_row_height(54).fill();
         let list = list.row_key(|i| TrackId::from(&played[i]));
-        list.show(|ui, i| self.history_row(ui, &played[i]));
+        let list = list.show(|ui, i| self.history_row(ui, &played[i]));
+        self.keep_offset(ui, &list, 0);
     }
 
     fn history_row(&mut self, ui: &mut Ui<'_>, track: &Track) {
@@ -560,7 +568,7 @@ impl Gui {
         }
         let list = ui.list(queue.len()).estimated_row_height(54).fill();
         let list = list.row_key(|i| TrackId::from(&queue[i]));
-        list.show(|ui, i| {
+        let list = list.show(|ui, i| {
             let track = Some(TrackId::from(&queue[i]));
             match self.library_row(ui, &queue[i], false, "移出播放列表") {
                 Some(RowAct::Play) => {
@@ -571,6 +579,7 @@ impl Gui {
                 None => {}
             }
         });
+        self.keep_offset(ui, &list, self.library as u64);
     }
 
     fn disliked(&mut self, ui: &mut Ui<'_>) {
@@ -661,10 +670,11 @@ impl Gui {
             Row::Group { name, .. } => (name.clone(), None),
             Row::Song(f) => (String::new(), Some(TrackId::from(&f.track))),
         });
-        list.show(|ui, i| match &rows[i] {
+        let list = list.show(|ui, i| match &rows[i] {
             Row::Group { name, count } => self.group_row(ui, name, *count),
             Row::Song(favorite) => self.song_row(ui, favorite),
         });
+        self.keep_offset(ui, &list, self.library as u64);
     }
 
     /// 播放列表和收藏列表共用的工具栏。`ids` 是列表里的全部视频。
@@ -949,13 +959,14 @@ impl Gui {
         let look = self.look;
         let mut s = self.status().settings.clone();
         let before = s.clone();
-        ui.scroll()
+        let (_, page) = ui
+            .scroll()
             .w_fill()
             .h_fill()
             .px(12)
             .pb(22)
             .gap(16)
-            .children(|ui| {
+            .children_with_response(|ui| {
                 section(ui, &look, "音源", |ui, rows| {
                     for source in [Source::Bilibili, Source::Youtube] {
                         let tip = "搜索和随机 FM 会使用已开启的音源。";
@@ -1096,6 +1107,7 @@ impl Gui {
                     );
                 });
             });
+        self.keep_offset(ui, &page, 0);
         if !s.bilibili && !s.youtube {
             notify(ui, Tone::Warning, "请至少保留一个音源");
         } else if s != before {

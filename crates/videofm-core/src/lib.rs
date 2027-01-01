@@ -193,9 +193,24 @@ pub fn format_time(seconds: u32) -> String {
     }
 }
 
+/// Unix 秒按本机时区显示成 `2026-12-30 18:05`。
+pub fn format_date(seconds: i64) -> Option<String> {
+    let time = chrono::DateTime::from_timestamp(seconds, 0)?;
+    let time = time.with_timezone(&chrono::Local);
+    Some(time.format("%Y-%m-%d %H:%M").to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates() {
+        let date = format_date(1_767_182_400).unwrap();
+        assert!(date.starts_with("2025-12-31 ") || date.starts_with("2026-01-01 "));
+        assert_eq!(date.len(), 16);
+        assert_eq!(format_date(i64::MAX), None);
+    }
 
     #[test]
     fn formats_time() {

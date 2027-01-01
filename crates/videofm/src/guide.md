@@ -17,7 +17,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm mute             静音或取消静音
     videofm seek 90          跳到第 90 秒，也可以写 1:30、+15、-15
     videofm timer 30         30 分钟后暂停，0 为取消
-    videofm info             当前视频的播放量、音质、链接和简介
+    videofm info             当前视频的发布时间、播放量、音质、链接和简介
     videofm video            用 mpv 看当前视频，Bilibili 有弹幕；看时暂停音频，关闭窗口或 video close 后接着听
     videofm download         下载当前视频（MP4，最高 1080p）到下载目录，也可以写保存路径
     videofm dislike          不感兴趣：换下一首，以后搜到也不再播放

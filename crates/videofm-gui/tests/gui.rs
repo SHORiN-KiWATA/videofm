@@ -158,6 +158,7 @@ fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
                 let details = Details {
                     quality: "AAC · 319 kbps".into(),
                     views: Some(1_234_567),
+                    published: Some(1_767_225_600),
                     description: "一镜到底的钢琴特别版。\n第二行简介".into(),
                 };
                 connection.send(&Response::Details(details))?;
@@ -941,4 +942,46 @@ fn danmaku_settings() {
     t.run(300);
     t.sent(&["\"watch\":false"]);
     assert!(t.ui.find(Role::Switch, "显示弹幕").is_none());
+}
+
+#[test]
+fn going_back_keeps_the_scroll_position() {
+    let mut t = Test::new("back", status());
+    t.click("搜索");
+    t.ui.type_text("影之刃零");
+    t.ui.key(Key::Enter);
+    t.run(400);
+    t.ui.scroll_at((200.0, 400.0), 0.0, 700.0);
+    t.run(400);
+    t.ui.hover(Role::Label, "影之刃零 1-13");
+    t.run(200);
+    let places = |t: &Test| -> Vec<_> {
+        let names = (1..=2).flat_map(|page| (0..20).map(move |i| format!("影之刃零 {page}-{i}")));
+        names
+            .filter_map(|n| Some((t.ui.find(Role::Label, &n)?.rect().y.round(), n)))
+            .collect()
+    };
+    let before = places(&t);
+    assert!(!before.iter().any(|(_, n)| n == "影之刃零 1-1"), "没有滚动");
+    t.click("视频信息");
+    t.click("关闭");
+    assert_eq!(places(&t), before);
+    // 重新打开时从头开始
+    t.click("关闭");
+    t.click("搜索");
+    assert!(t.has("影之刃零 1-1"));
+
+    t.click("关闭");
+    open_menu(&mut t, "设置");
+    let top = |t: &Test| {
+        t.ui.find(Role::Button, "登录 Bilibili")
+            .map(|b| b.rect().y.round())
+    };
+    t.ui.scroll_at((200.0, 300.0), 0.0, 30.0);
+    t.run(400);
+    let before = top(&t);
+    assert!(before.is_some());
+    t.click("登录 Bilibili");
+    t.click("关闭");
+    assert_eq!(top(&t), before);
 }

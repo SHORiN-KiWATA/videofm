@@ -169,6 +169,9 @@ pub struct Details {
     pub quality: String,
     #[serde(default)]
     pub views: Option<u64>,
+    /// 发布时间，Unix 秒。
+    #[serde(default)]
+    pub published: Option<i64>,
     pub description: String,
 }
 

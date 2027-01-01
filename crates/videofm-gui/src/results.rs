@@ -277,7 +277,7 @@ impl Gui {
             let rows = ui.list(tracks.len()).estimated_row_height(ROW + 2.0).fill();
             let serial = self.found.serial;
             let rows = rows.row_key(|i| (serial, TrackId::from(&tracks[i])));
-            rows.show(|ui, i| {
+            let list = rows.show(|ui, i| {
                 last = last.max(i);
                 match self.any_row(ui, &tracks[i]) {
                     Some(CoverAction::Play) => play = Some((i, false)),
@@ -286,6 +286,7 @@ impl Gui {
                     None => {}
                 }
             });
+            self.keep_offset(ui, &list, source as u64);
             // 后面几页没取到，不影响已有的
             if let Some(error) = &error {
                 let row = ui.row().w_fill().h(36).gap(8).items_center();

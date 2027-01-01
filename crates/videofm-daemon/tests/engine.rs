@@ -144,6 +144,7 @@ impl Backend for Fake {
             headers: Vec::new(),
             quality: "测试音质".into(),
             views: Some(7),
+            published: None,
             description: "简介".into(),
             parts: match track.title.contains('集') {
                 true => vec!["上".into(), "中".into(), "下".into()],

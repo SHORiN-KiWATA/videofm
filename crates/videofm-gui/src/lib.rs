@@ -131,6 +131,10 @@ pub struct Gui {
 
     /// 依次叠起来的面板，最后一个在最上面。
     panels: Vec<Panel>,
+    /// 各页的列表滚到了哪里。盖住的页不画，界面框架不会替它记着。
+    offsets: HashMap<(Panel, u64), f32>,
+    /// 刚从上面一页返回，要滚回原处。
+    returned: bool,
     library: Library,
     volume_open: bool,
 
@@ -263,6 +267,8 @@ impl Gui {
             levels: Vec::new(),
             drawn_at: None,
             panels: Vec::new(),
+            offsets: HashMap::new(),
+            returned: false,
             library: Library::Queue,
             volume_open: false,
             query: String::new(),
@@ -441,7 +447,23 @@ impl Gui {
     }
 
     fn open(&mut self, panel: Panel) {
+        self.returned = false;
+        self.offsets.retain(|(of, _), _| *of != panel);
         self.panels.push(panel);
+    }
+
+    /// 记住列表滚到了哪里，返回时滚回去。同一页有几个列表时用 `which` 区分。
+    fn keep_offset(&mut self, ui: &mut Ui<'_>, list: &Response, which: u64) {
+        let Some(&panel) = self.panels.last() else {
+            return;
+        };
+        if std::mem::take(&mut self.returned) {
+            if let Some(&offset) = self.offsets.get(&(panel, which)) {
+                ui.set_scroll_offset(list, offset);
+            }
+        } else {
+            self.offsets.insert((panel, which), ui.scroll_offset(list));
+        }
     }
 
     /// 每次都先显示播放列表。
@@ -468,6 +490,7 @@ impl Gui {
     }
 
     fn close(&mut self) {
+        self.returned = true;
         match self.panels.pop() {
             Some(Panel::Library) => self.leave_favorites(),
             Some(Panel::Search) => {

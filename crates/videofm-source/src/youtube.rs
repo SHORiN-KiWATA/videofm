@@ -221,6 +221,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
             .trim()
             .to_owned(),
         views: data["view_count"].as_u64(),
+        published: data["timestamp"].as_i64(),
         parts: Vec::new(),
     })
 }

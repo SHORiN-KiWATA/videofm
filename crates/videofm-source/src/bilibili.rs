@@ -315,6 +315,7 @@ impl Bilibili {
             quality,
             description: view["desc"].as_str().unwrap_or_default().trim().to_owned(),
             views: view["stat"]["view"].as_u64(),
+            published: view["pubdate"].as_i64(),
             parts: match pages {
                 [] | [_] => Vec::new(),
                 pages => (pages.iter())
