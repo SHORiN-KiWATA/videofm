@@ -1,0 +1,10 @@
+[package]
+name = "ybfm-source"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+ureq = { version = "3", features = ["json"] }
+ybfm-core.workspace = true

@@ -1,0 +1,125 @@
+//! 各层共用的数据模型，不含任何平台或网络代码。
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Bilibili,
+    Youtube,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Bilibili => "Bilibili",
+            Source::Youtube => "YouTube",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: String,
+    pub source: Source,
+    pub title: String,
+    pub artist: String,
+    pub duration: u32,
+    pub url: String,
+    #[serde(default)]
+    pub cover_url: String,
+}
+
+impl Track {
+    pub fn same(&self, other: &Track) -> bool {
+        self.source == other.source && self.id == other.id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Favorite {
+    pub group: String,
+    pub track: Track,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FavMode {
+    Loop,
+    Sequential,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FavScope {
+    Group,
+    All,
+}
+
+/// 一首播完之后：接着放，还是停住。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EndBehavior {
+    Loop,
+    Pause,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub onboarded: bool,
+    pub bilibili: bool,
+    pub youtube: bool,
+    pub fav_mode: FavMode,
+    pub fav_scope: FavScope,
+    pub end_behavior: EndBehavior,
+    pub theme: Theme,
+    pub show_cover: bool,
+    pub volume: u8,
+    pub muted: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            onboarded: false,
+            bilibili: true,
+            youtube: true,
+            fav_mode: FavMode::Loop,
+            fav_scope: FavScope::Group,
+            end_behavior: EndBehavior::Loop,
+            theme: Theme::Dark,
+            show_cover: true,
+            volume: 75,
+            muted: false,
+        }
+    }
+}
+
+/// `75` 显示成 `01:15`，超过一小时显示成 `1:02:03`。
+pub fn format_time(seconds: u32) -> String {
+    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_time() {
+        assert_eq!(format_time(75), "01:15");
+        assert_eq!(format_time(3723), "1:02:03");
+    }
+}

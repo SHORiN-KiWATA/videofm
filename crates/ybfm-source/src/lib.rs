@@ -1,0 +1,52 @@
+//! 音源：搜索视频，取得音频直链和简介。调用会阻塞，由上层放到后台线程。
+
+mod bilibili;
+mod youtube;
+
+use std::fmt;
+
+use ybfm_core::{Source, Track};
+
+/// 每个关键词最多翻到第几页，随机电台在这些页里挑。
+pub const MAX_PAGE: u32 = 5;
+
+#[derive(Debug, Clone)]
+pub struct Stream {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub quality: String,
+    pub description: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Error(pub String);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Error {}
+
+#[derive(Default)]
+pub struct Sources {
+    bilibili: bilibili::Bilibili,
+}
+
+impl Sources {
+    /// 搜索第 `page` 页（从 1 开始）。页数超出时返回空列表。
+    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+        match source {
+            Source::Bilibili => self.bilibili.search(query, page),
+            Source::Youtube => youtube::search(query, page),
+        }
+    }
+
+    pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+        match track.source {
+            Source::Bilibili => self.bilibili.resolve(track),
+            Source::Youtube => youtube::resolve(track),
+        }
+    }
+}
