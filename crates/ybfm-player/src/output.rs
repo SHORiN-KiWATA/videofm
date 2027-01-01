@@ -1,4 +1,4 @@
-//! 声音输出。平台差异都由 cpal 处理。
+//! 声音输出。Linux 上优先直接连接声音服务，其余交给 cpal。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +24,10 @@ pub enum Output {
 
 /// 打开着的声音设备，丢弃时关闭。
 pub enum Stream {
+    #[cfg(target_os = "linux")]
+    Pulse {
+        _stream: crate::pulse::Stream,
+    },
     Device {
         _stream: cpal::Stream,
     },
@@ -36,9 +40,15 @@ pub enum Stream {
 impl Output {
     pub fn open(self, rate: u32, shared: &Arc<Shared>) -> Result<Stream, String> {
         match self {
-            Self::Default => open_device(rate, shared)
-                .map_err(|e| format!("无法打开声音设备：{e}"))
-                .map(|_stream| Stream::Device { _stream }),
+            Self::Default => {
+                #[cfg(target_os = "linux")]
+                if let Ok(_stream) = crate::pulse::open(rate, shared) {
+                    return Ok(Stream::Pulse { _stream });
+                }
+                open_device(rate, shared)
+                    .map_err(|e| format!("无法打开声音设备：{e}"))
+                    .map(|_stream| Stream::Device { _stream })
+            }
             Self::Null => Ok(open_null(rate, shared.clone())),
         }
     }

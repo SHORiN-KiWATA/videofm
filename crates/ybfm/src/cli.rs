@@ -9,7 +9,7 @@ use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use serde_json::json;
 use ybfm_core::protocol::{LoginPhase, Mode, Playback, Request, Response, Status, TrackId};
-use ybfm_core::{EndBehavior, FavMode, Settings, format_time};
+use ybfm_core::{EndBehavior, FavMode, Settings, Source, format_time};
 use ybfm_ipc::Connection;
 
 use crate::paths::Paths;
@@ -38,6 +38,8 @@ ybfm：Bilibili 和 YouTube 随机音乐播放器
   history [clear]  查看或清空搜索历史
   set [名称 值]    查看或修改设置
   login / logout   扫码登录或退出 Bilibili 账号
+  login youtube [浏览器]
+                   使用浏览器里的 YouTube 登录；logout youtube 退出
   quit             停止播放并退出后台
   guide            查看供 AI Agent 使用的完整说明
 ";
@@ -133,11 +135,15 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("played", []) => cli.played(),
         ("played", ["clear"]) => cli.act(Request::ClearHistory),
         ("played", ["play", number]) => cli.play_history(number),
-        ("login", []) => cli.login(),
-        ("logout", []) => {
-            cli.ask(&mut service::connect(&cli.paths)?, &Request::Logout)?;
-            print(if json { "{}\n" } else { "已退出登录\n" })
-        }
+        ("login", [] | ["bilibili"]) => cli.login(Source::Bilibili, None),
+        ("login", ["youtube"]) => cli.login(Source::Youtube, None),
+        ("login", ["youtube", browser]) => cli.login(Source::Youtube, Some(browser)),
+        ("logout", []) => cli.logout(Source::Bilibili),
+        ("logout", [source]) => match *source {
+            "bilibili" => cli.logout(Source::Bilibili),
+            "youtube" => cli.logout(Source::Youtube),
+            _ => usage("音源应为 bilibili 或 youtube"),
+        },
         ("history", []) => cli.history(),
         ("history", ["clear"]) => cli.act(Request::ForgetSearches { query: None }),
         ("set", rest) => cli.set(rest),
@@ -290,10 +296,37 @@ impl Cli {
         })
     }
 
-    /// 在终端里显示二维码，等到登录成功。
-    fn login(&self) -> Outcome {
+    fn logout(&self, source: Source) -> Outcome {
+        self.ask(
+            &mut service::connect(&self.paths)?,
+            &Request::Logout { source },
+        )?;
+        print(if self.json {
+            "{}\n"
+        } else {
+            "已退出登录\n"
+        })
+    }
+
+    /// Bilibili 在终端里显示二维码，等到登录成功。YouTube 没有指定浏览器时列出可选的。
+    fn login(&self, source: Source, browser: Option<&str>) -> Outcome {
         let mut connection = service::connect(&self.paths)?;
-        let mut status = self.ask(&mut connection, &Request::Login)?;
+        let mut browser = browser.map(str::to_owned);
+        if source == Source::Youtube {
+            let list = self.ask(&mut connection, &Request::Status)?.browsers;
+            let wanted = browser.unwrap_or_default();
+            browser = list
+                .iter()
+                .find(|b| b.eq_ignore_ascii_case(&wanted))
+                .cloned();
+            if browser.is_none() {
+                return usage(format!(
+                    "请先在浏览器中登录 YouTube，再指定该浏览器，例如 ybfm login youtube firefox\n可选：{}",
+                    list.join("、")
+                ));
+            }
+        }
+        let mut status = self.ask(&mut connection, &Request::Login { source, browser })?;
         let mut shown = LoginPhase::Preparing;
         let result = loop {
             let Some(login) = status.login.take() else {
@@ -307,7 +340,9 @@ impl Cli {
                     LoginPhase::Scanned => eprintln!("扫码成功，请在手机上确认登录"),
                     LoginPhase::Expired => break Err("二维码已过期，请重新执行 ybfm login".into()),
                     LoginPhase::Failed(reason) => break Err(reason.clone()),
-                    LoginPhase::Done => break Ok(status.account.unwrap_or_default()),
+                    LoginPhase::Done => {
+                        break Ok(status.account(source).unwrap_or_default().to_owned());
+                    }
                     _ => {}
                 }
                 shown = login.phase;

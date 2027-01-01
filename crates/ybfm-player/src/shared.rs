@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
+use crate::layout::Layout;
 use crate::{Entry, spectrum};
 
 /// 声音统一成双声道。
@@ -47,6 +48,9 @@ pub struct State {
     frames: u64,
     pub rate: u32,
 
+    /// 当前歌曲的分段表，另开线程取，免得卡住换歌。
+    pub layout: Option<Result<Arc<Layout>, String>>,
+
     /// 下载好、等待解码的数据。
     pub chunks: VecDeque<Vec<u8>>,
     /// 下载结束了，或者出错了。
@@ -75,6 +79,7 @@ impl Default for State {
             start: 0.0,
             frames: 0,
             rate: 48000,
+            layout: None,
             chunks: VecDeque::new(),
             download: None,
             pcm: VecDeque::new(),
@@ -91,6 +96,7 @@ impl State {
         self.turn += 1;
         self.start = at.max(0.0);
         self.frames = 0;
+        self.layout = None;
         self.chunks = VecDeque::new();
         self.download = None;
         self.pcm.clear();
@@ -148,7 +154,9 @@ impl State {
         let from = self.played.saturating_sub(frames * CHANNELS);
         let samples: Vec<f32> = self.pcm.range(from..self.played).copied().collect();
         samples
-            .chunks_exact(CHANNELS)
+            .as_chunks::<CHANNELS>()
+            .0
+            .iter()
             .map(|f| f.iter().sum::<f32>() / CHANNELS as f32)
             .collect()
     }

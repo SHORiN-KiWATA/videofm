@@ -41,9 +41,10 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
 ## 登录
 
     ybfm login            在终端显示二维码，用 Bilibili 手机客户端扫码登录（需要用户本人操作）
-    ybfm logout           退出登录
+    ybfm logout           退出 Bilibili 登录
+    ybfm login youtube firefox   使用 Firefox 里已有的 YouTube 登录（logout youtube 退出）
 
-登录是可选的，登录后 Bilibili 的搜索和音质以该账号为准。登录信息只保存在本机的 `~/.local/share/ybfm/bilibili.json`，等同于密码，不要读取或外传。YouTube 暂不支持登录。
+登录是可选的，登录后 Bilibili 的搜索和音质以该账号为准。登录信息只保存在本机的 `~/.local/share/ybfm/bilibili.json`，等同于密码，不要读取或外传。YouTube 只记录浏览器名，登录信息由 yt-dlp 每次从浏览器读取，只用于搜索和限制观看的视频。
 
 ## 约定
 
@@ -51,4 +52,4 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
 - 任何命令加 `--json` 输出 JSON，适合程序读取；时间单位是秒。
 - 退出码：0 成功，1 执行失败（原因在标准错误），2 命令有误。
 - 关键词以 `-` 开头时写在 `--` 后面：`ybfm fm -- -关键词`。
-- 需要安装 mpv；听 YouTube 还需要 yt-dlp。
+- 听 YouTube 需要安装 yt-dlp。

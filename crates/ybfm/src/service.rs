@@ -12,14 +12,15 @@ use std::time::{Duration, Instant};
 use ybfm_core::protocol::{Request, Response};
 use ybfm_daemon::{Engine, Handle, Store};
 use ybfm_ipc::Connection;
+use ybfm_player::Output;
 use ybfm_source::Sources;
 
 use crate::paths::Paths;
 
 const START_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// 附加的 mpv 参数，空格分隔，例如 `--audio-device=…`。
-const MPV_ARGS: &str = "YBFM_MPV_ARGS";
+/// 设为 `null` 时不出声，供测试使用。
+const OUTPUT: &str = "YBFM_OUTPUT";
 
 /// 在当前进程里运行后台，直到收到停止请求。已经有一个在运行时直接返回。
 pub fn run(paths: &Paths) -> io::Result<()> {
@@ -31,10 +32,12 @@ pub fn run(paths: &Paths) -> io::Result<()> {
         Err(TryLockError::Error(e)) => return Err(e),
     }
     fs::write(paths.build(), paths.stamp.to_string())?;
-    let args = std::env::var(MPV_ARGS).unwrap_or_default();
-    let args = args.split_whitespace().map(str::to_owned).collect();
+    let output = match std::env::var(OUTPUT).as_deref() {
+        Ok("null") => Output::Null,
+        _ => Output::Default,
+    };
     let store = Store::new(&paths.config, &paths.data);
-    let (engine, handle) = Engine::new(Arc::new(Sources::default()), store, args)?;
+    let (engine, handle) = Engine::new(Arc::new(Sources::default()), store, output)?;
     let listener = ybfm_ipc::listen(&paths.socket())?;
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {

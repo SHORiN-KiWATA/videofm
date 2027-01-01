@@ -1,6 +1,7 @@
 //! 工作线程：解码并管理声音输出。
 
 use std::io::Cursor;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, MutexGuard};
 use std::thread;
@@ -27,6 +28,7 @@ struct Stale;
 enum Stop {
     Stale,
     Failed(String),
+    NoOutput(String),
 }
 
 impl From<Stale> for Stop {
@@ -79,7 +81,9 @@ pub fn run(shared: &Arc<Shared>, output: Output, events: &Sender<Event>) {
             continue;
         };
         drop(state);
-        let result = worker.play(&task, turn, at);
+        // 解码库遇到少见的数据可能崩溃，只当这一首放不了
+        let result = catch_unwind(AssertUnwindSafe(|| worker.play(&task, turn, at)))
+            .unwrap_or_else(|_| Err(Stop::Failed("不支持的音频格式".into())));
         let mut state = shared.lock();
         // 结束的同时可能正好跳转或换歌了
         if state.turn != turn {
@@ -88,6 +92,7 @@ pub fn run(shared: &Arc<Shared>, output: Output, events: &Sender<Event>) {
         let event = match result {
             Ok(()) => Event::Finished(task.entry),
             Err(Stop::Failed(reason)) => Event::Failed(task.entry, reason),
+            Err(Stop::NoOutput(reason)) => Event::NoOutput(task.entry, reason),
             Err(Stop::Stale) => continue,
         };
         state.task = None;
@@ -127,7 +132,12 @@ impl Worker<'_> {
                 self.queue(task, turn, block.rate, &block.samples[drop * CHANNELS..])?;
             }
         }
-        // 等最后一点声音放完
+        // 设备里还存着约 100 毫秒的声音，补一小段静音，等它放完
+        {
+            let mut state = self.current(turn)?;
+            let silence = vec![0.0; state.rate as usize * 3 / 20 * CHANNELS];
+            state.push(&silence);
+        }
         self.wait_until(turn, |state| state.pending() == 0)?;
         Ok(())
     }
@@ -140,8 +150,29 @@ impl Worker<'_> {
         }
         self.opened = None;
         let client = Client::new(&task.headers);
-        let alive = || self.shared.lock().turn == turn;
-        let layout = Arc::new(Layout::open(&client, &task.url, alive)?);
+        {
+            let (shared, client, url) = (self.shared.clone(), client.clone(), task.url.clone());
+            thread::spawn(move || {
+                let alive = || shared.lock().turn == turn;
+                let layout = Layout::open(&client, &url, alive).map(Arc::new);
+                let mut state = shared.lock();
+                if state.turn == turn {
+                    state.layout = Some(layout);
+                    shared.changed.notify_all();
+                }
+            });
+        }
+        let mut state = self.current(turn)?;
+        let layout = loop {
+            if let Some(layout) = state.layout.take() {
+                break layout?;
+            }
+            state = self.shared.wait(state);
+            if state.turn != turn {
+                return Err(Stop::Stale);
+            }
+        };
+        drop(state);
         self.opened = Some((task.entry, client.clone(), layout.clone()));
         Ok((client, layout))
     }
@@ -220,7 +251,7 @@ impl Worker<'_> {
                     self.stream = Some((rate, stream));
                     return Ok(());
                 }
-                Err(e) if Instant::now() > end => return Err(Stop::Failed(e)),
+                Err(e) if Instant::now() > end => return Err(Stop::NoOutput(e)),
                 Err(_) => thread::sleep(REOPEN_WAIT),
             }
         }

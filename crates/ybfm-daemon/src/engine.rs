@@ -8,16 +8,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ybfm_core::protocol::{
-    Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId,
+    Account, Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId,
 };
 use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
-use ybfm_player::{Entry, Event, Player};
+use ybfm_player::{Entry, Event, Output, Player};
 use ybfm_source::{Error, MAX_PAGE, Poll, Sources, Stream, Ticket};
 
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
 use crate::login::{Attempt, Update};
-use crate::store::Account;
+use crate::store::Account as Saved;
 
 const FRAME: Duration = Duration::from_millis(33);
 const TICK: Duration = Duration::from_secs(1);
@@ -28,6 +28,8 @@ const MAX_FAILURES: u32 = 6;
 const MAX_HISTORY: usize = 50;
 const MAX_TIMER: u32 = 360;
 const MAX_SEARCHES: usize = 10;
+/// 重新取直链之后又放了这么多秒，再断开就再取一次。
+const RETRY_AGAIN: f64 = 30.0;
 const MAX_PLAYED: usize = 100;
 /// 播过几秒之后，「上一首」先回到开头。
 const RESTART_AFTER: f64 = 4.0;
@@ -40,6 +42,9 @@ pub trait Backend: Send + Sync + 'static {
     fn login_start(&self) -> Result<Ticket, Error>;
     fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error>;
     fn account(&self, cookie: &str) -> Result<Option<String>, Error>;
+    fn set_browser(&self, browser: Option<String>);
+    fn browsers(&self) -> Vec<String>;
+    fn browser_logged_in(&self, browser: &str) -> Result<bool, Error>;
 }
 
 impl Backend for Sources {
@@ -61,6 +66,15 @@ impl Backend for Sources {
     fn account(&self, cookie: &str) -> Result<Option<String>, Error> {
         Sources::account(self, cookie)
     }
+    fn set_browser(&self, browser: Option<String>) {
+        Sources::set_browser(self, browser);
+    }
+    fn browsers(&self) -> Vec<String> {
+        Sources::browsers(self)
+    }
+    fn browser_logged_in(&self, browser: &str) -> Result<bool, Error> {
+        Sources::browser_logged_in(self, browser)
+    }
 }
 
 enum Message {
@@ -69,7 +83,7 @@ enum Message {
         spectrum: bool,
         sender: Sender<Push>,
     },
-    Player(u64, Event),
+    Player(Event),
     Found {
         search: u64,
         result: Result<Vec<Track>, Error>,
@@ -81,6 +95,7 @@ enum Message {
     Login(Arc<AtomicBool>, Update),
     /// 启动时核对登录是否还有效。
     Checked(Result<Option<String>, Error>),
+    BrowserChecked(String, Result<bool, Error>),
 }
 
 /// 引擎的入口，可以随意复制给各个连接。
@@ -117,7 +132,6 @@ struct Watcher {
 pub struct Engine {
     backend: Arc<dyn Backend>,
     store: Store,
-    player_args: Vec<String>,
     inbox: Receiver<Message>,
     outbox: Sender<Message>,
 
@@ -128,11 +142,12 @@ pub struct Engine {
     /// 这一轮实际拿去搜索的词。
     played: Vec<Track>,
     disliked: Vec<TrackId>,
-    account: Option<Account>,
+    account: Option<Saved>,
+    /// 用哪个浏览器里的 YouTube 登录。
+    browser: Option<String>,
     login: Option<(Login, Attempt)>,
 
-    player: Option<Player>,
-    player_id: u64,
+    player: Player,
     entry: Option<Entry>,
     spectrum_on: bool,
 
@@ -143,7 +158,8 @@ pub struct Engine {
     resume_at: f64,
     position: f64,
     duration: f64,
-    retried: bool,
+    /// 上次重新取直链时放到第几秒。
+    retried_at: Option<f64>,
     failures: u32,
     error: Option<String>,
 
@@ -173,7 +189,7 @@ impl Engine {
     pub fn new(
         backend: Arc<dyn Backend>,
         store: Store,
-        player_args: Vec<String>,
+        output: Output,
     ) -> std::io::Result<(Self, Handle)> {
         let (settings, favorites) = store.load()?;
         let searches = store.load_searches()?;
@@ -181,17 +197,38 @@ impl Engine {
         let handle = Handle(outbox.clone());
         let (played, disliked) = (store.load_played()?, store.load_disliked()?);
         let account = store.load_account()?;
-        if let Some(Account { cookie, .. }) = account.clone() {
+        if let Some(Saved { cookie, .. }) = account.clone() {
             backend.set_login(Some(cookie.clone()));
             let (backend, outbox) = (backend.clone(), outbox.clone());
             thread::spawn(move || {
                 let _ = outbox.send(Message::Checked(backend.account(&cookie)));
             });
         }
+        let browser = store.load_browser()?;
+        if let Some(browser) = browser.clone() {
+            backend.set_browser(Some(browser.clone()));
+            let (backend, outbox) = (backend.clone(), outbox.clone());
+            thread::spawn(move || {
+                let result = backend.browser_logged_in(&browser);
+                let _ = outbox.send(Message::BrowserChecked(browser, result));
+            });
+        }
+        let (player, events) = Player::new(output);
+        player.set_volume(settings.volume);
+        player.set_mute(settings.muted);
+        {
+            let outbox = outbox.clone();
+            thread::spawn(move || {
+                for event in events {
+                    if outbox.send(Message::Player(event)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         let engine = Self {
             backend,
             store,
-            player_args,
             inbox,
             outbox,
             settings,
@@ -200,9 +237,9 @@ impl Engine {
             played,
             disliked,
             account,
+            browser,
             login: None,
-            player: None,
-            player_id: 0,
+            player,
             entry: None,
             spectrum_on: false,
             playback: Playback::Stopped,
@@ -213,7 +250,7 @@ impl Engine {
             resume_at: 0.0,
             position: 0.0,
             duration: 0.0,
-            retried: false,
+            retried_at: None,
             failures: 0,
             error: None,
             pool: Pool::default(),
@@ -248,7 +285,7 @@ impl Engine {
             };
             match message {
                 Ok(Message::Request(Request::Shutdown, reply)) => {
-                    drop(self.player.take());
+                    self.player.stop();
                     let _ = reply.send(Response::Ok(Box::new(self.status())));
                     return;
                 }
@@ -299,8 +336,7 @@ impl Engine {
                 self.watchers.push(Watcher { spectrum, sender });
                 self.dirty = true;
             }
-            Message::Player(id, event) if id == self.player_id => self.player_event(event),
-            Message::Player(..) => {}
+            Message::Player(event) => self.player_event(event),
             Message::Found { search, result } if search == self.search => self.found(result),
             Message::Found { .. } => {}
             Message::Resolved { track, result } => self.resolved(track, result),
@@ -310,6 +346,16 @@ impl Engine {
                 }
             }
             Message::Checked(result) => self.checked(result),
+            Message::BrowserChecked(browser, Ok(false))
+                if self.browser == Some(browser.clone()) =>
+            {
+                self.error = Some(match self.set_browser(None) {
+                    Ok(()) => format!("{browser} 中的 YouTube 登录已失效，请重新登录"),
+                    Err(e) => e,
+                });
+                self.dirty = true;
+            }
+            Message::BrowserChecked(..) => {}
         }
     }
 
@@ -336,11 +382,14 @@ impl Engine {
             Request::PlayHistory { track } => self.play_history(&track)?,
             Request::ClearHistory => self.save_played(Vec::new())?,
             Request::SetDisliked { track, on } => self.set_disliked(track, on)?,
-            Request::Login => self.start_login(),
+            Request::Login { source, browser } => self.start_login(source, browser)?,
             Request::CancelLogin => self.login = None,
-            Request::Logout => {
+            Request::Logout { source } => {
                 self.login = None;
-                self.set_account(None)?;
+                match source {
+                    Source::Bilibili => self.set_account(None)?,
+                    Source::Youtube => self.set_browser(None)?,
+                }
             }
             Request::ToggleFavorite => self.toggle_favorite()?,
             Request::RemoveFavorites { tracks } => {
@@ -602,7 +651,7 @@ impl Engine {
         self.want_next = false;
         self.position = 0.0;
         self.resume_at = 0.0;
-        self.retried = false;
+        self.retried_at = None;
         self.duration = f64::from(track.duration);
         self.track = Some(track);
         self.dirty = true;
@@ -623,16 +672,9 @@ impl Engine {
             self.resolve(&track);
             return;
         };
-        let result = self
-            .player()
-            .and_then(|p| p.load(&stream.url, &stream.headers));
-        match result {
-            Ok(entry) => self.entry = Some(entry),
-            Err(e) => {
-                self.playback = Playback::Stopped;
-                self.error = Some(e.0);
-            }
-        }
+        let at = std::mem::take(&mut self.resume_at);
+        self.position = at;
+        self.entry = Some(self.player.load(&stream.url, &stream.headers, at));
         self.dirty = true;
     }
 
@@ -701,44 +743,13 @@ impl Engine {
         }
     }
 
-    fn player(&mut self) -> Result<&Player, ybfm_player::Error> {
-        if self.player.is_none() {
-            let args: Vec<&str> = self.player_args.iter().map(String::as_str).collect();
-            let (player, events) = Player::spawn(&args)?;
-            self.player_id += 1;
-            self.spectrum_on = false;
-            let (id, outbox) = (self.player_id, self.outbox.clone());
-            thread::spawn(move || {
-                for event in events {
-                    if outbox.send(Message::Player(id, event)).is_err() {
-                        break;
-                    }
-                }
-            });
-            player.set_volume(self.settings.volume)?;
-            player.set_mute(self.settings.muted)?;
-            self.player = Some(player);
-        }
-        Ok(self.player.as_ref().expect("刚刚启动"))
-    }
-
     fn player_event(&mut self, event: Event) {
         self.dirty = true;
         match event {
-            Event::Started => {
-                if self.entry.is_none() || self.playback != Playback::Loading {
-                    return;
+            Event::Started(entry) if self.entry == Some(entry) => {
+                if let Some(duration) = self.player.duration() {
+                    self.duration = duration;
                 }
-                let at = std::mem::take(&mut self.resume_at);
-                if let Some(player) = &self.player {
-                    if at > 0.0 {
-                        let _ = player.seek(at);
-                    }
-                    if let Some(duration) = player.duration() {
-                        self.duration = duration;
-                    }
-                }
-                self.position = at;
                 self.playback = Playback::Playing;
                 self.failures = 0;
                 self.error = None;
@@ -747,29 +758,25 @@ impl Engine {
             }
             Event::Finished(entry) if self.entry == Some(entry) => {
                 self.entry = None;
-                // 直链中途断开也会报告播完
-                if self.position + 15.0 < self.duration && !self.retried {
-                    self.reload();
-                } else {
-                    self.advance(true);
-                }
+                self.advance(true);
             }
             Event::Failed(entry, reason) if self.entry == Some(entry) => {
+                self.position = self.player.position();
                 self.entry = None;
-                if self.retried {
-                    self.failed(reason)
+                // 刚重新取过又失败，就不再试了
+                if (self.retried_at).is_some_and(|at| self.position < at + RETRY_AGAIN) {
+                    self.failed(reason);
                 } else {
-                    self.reload()
+                    self.reload();
                 }
             }
-            Event::Exited => {
-                self.player = None;
-                self.spectrum_on = false;
-                if self.entry.take().is_some() {
-                    self.resume_at = self.position;
-                    self.playback = Playback::Paused;
-                    self.error = Some("播放器意外退出".into());
-                }
+            // 换一首也一样放不了，停在原处等设备恢复
+            Event::NoOutput(entry, reason) if self.entry == Some(entry) => {
+                self.entry = None;
+                self.position = self.player.position();
+                self.resume_at = self.position;
+                self.playback = Playback::Paused;
+                self.error = Some(reason);
             }
             _ => {}
         }
@@ -777,7 +784,7 @@ impl Engine {
 
     /// 直链可能过期了，重新取一次，从断开的地方接着放。
     fn reload(&mut self) {
-        self.retried = true;
+        self.retried_at = Some(self.position);
         self.resume_at = self.position;
         self.playback = Playback::Loading;
         if let Some(track) = &self.track {
@@ -802,19 +809,15 @@ impl Engine {
 
     /// 让播放器静下来，不改变当前歌曲。
     fn halt(&mut self) {
-        if self.entry.take().is_some()
-            && let Some(player) = &self.player
-        {
-            let _ = player.stop();
+        if self.entry.take().is_some() {
+            self.player.stop();
         }
     }
 
     /// 现在放到第几秒。
     fn now(&mut self) -> f64 {
-        if self.playback == Playback::Playing
-            && let Some(position) = self.player.as_ref().and_then(Player::position)
-        {
-            self.position = position;
+        if self.playback == Playback::Playing && self.entry.is_some() {
+            self.position = self.player.position();
         }
         self.position
     }
@@ -823,9 +826,7 @@ impl Engine {
         match self.playback {
             Playback::Playing => {
                 self.now();
-                if let Some(player) = &self.player {
-                    let _ = player.set_pause(true);
-                }
+                self.player.set_pause(true);
                 self.playback = Playback::Paused;
             }
             Playback::Loading => {
@@ -848,15 +849,13 @@ impl Engine {
             self.start_fm(&query);
             return Ok(());
         }
-        if self.entry.is_some()
-            && let Some(player) = &self.player
-        {
-            player.set_pause(false).map_err(|e| e.0)?;
+        if self.entry.is_some() {
+            self.player.set_pause(false);
             self.playback = Playback::Playing;
             return Ok(());
         }
         self.failures = 0;
-        self.retried = false;
+        self.retried_at = None;
         self.error = None;
         self.position = self.resume_at;
         self.playback = Playback::Loading;
@@ -870,9 +869,7 @@ impl Engine {
         }
         let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
         if self.entry.is_some() && self.playback != Playback::Loading {
-            if let Some(player) = &self.player {
-                player.seek(seconds).map_err(|e| e.0)?;
-            }
+            self.player.seek(seconds);
         } else {
             self.resume_at = seconds;
         }
@@ -958,16 +955,22 @@ impl Engine {
 
     // ---- 登录 ----
 
-    fn start_login(&mut self) {
+    fn start_login(&mut self, source: Source, browser: Option<String>) -> Result<(), String> {
+        let browser = match source {
+            Source::Bilibili => None,
+            Source::Youtube => Some(browser.ok_or("请选择浏览器")?),
+        };
         let outbox = self.outbox.clone();
-        let attempt = Attempt::start(self.backend.clone(), move |stop, update| {
+        let attempt = Attempt::start(self.backend.clone(), browser, move |stop, update| {
             let _ = outbox.send(Message::Login(stop.clone(), update));
         });
         let login = Login {
+            source,
             url: String::new(),
             phase: LoginPhase::Preparing,
         };
         self.login = Some((login, attempt));
+        Ok(())
     }
 
     fn login_update(&mut self, update: Update) {
@@ -983,6 +986,10 @@ impl Engine {
                 Ok(()) => LoginPhase::Done,
                 Err(e) => LoginPhase::Failed(e),
             },
+            Update::Browser(browser) => match self.set_browser(Some(browser)) {
+                Ok(()) => LoginPhase::Done,
+                Err(e) => LoginPhase::Failed(e),
+            },
         };
         if let Some((login, _)) = &mut self.login {
             login.phase = phase;
@@ -990,13 +997,27 @@ impl Engine {
         self.dirty = true;
     }
 
-    /// 换账号后搜索结果会不同，还没放的重新搜。
-    fn set_account(&mut self, account: Option<Account>) -> Result<(), String> {
+    fn set_account(&mut self, account: Option<Saved>) -> Result<(), String> {
         (self.store.save_account(account.as_ref()))
             .map_err(|e| format!("登录信息保存失败：{e}"))?;
         self.backend
             .set_login(account.as_ref().map(|a| a.cookie.clone()));
         self.account = account;
+        self.search_again();
+        Ok(())
+    }
+
+    fn set_browser(&mut self, browser: Option<String>) -> Result<(), String> {
+        (self.store.save_browser(browser.as_deref()))
+            .map_err(|e| format!("登录设置保存失败：{e}"))?;
+        self.backend.set_browser(browser.clone());
+        self.browser = browser;
+        self.search_again();
+        Ok(())
+    }
+
+    /// 换账号后搜索结果会不同，还没放的重新搜。
+    fn search_again(&mut self) {
         if matches!(self.mode, Mode::Fm { .. }) {
             self.pool.discard();
             self.upcoming = None;
@@ -1009,7 +1030,6 @@ impl Engine {
                 self.prepare_next();
             }
         }
-        Ok(())
     }
 
     fn checked(&mut self, result: Result<Option<String>, Error>) {
@@ -1107,10 +1127,8 @@ impl Engine {
         let sources = self.enabled_sources();
         self.pool.retain(|t| sources.contains(&t.source));
         self.upcoming = self.upcoming.take().filter(|t| sources.contains(&t.source));
-        if let Some(player) = &self.player {
-            player.set_volume(self.settings.volume).map_err(|e| e.0)?;
-            player.set_mute(self.settings.muted).map_err(|e| e.0)?;
-        }
+        self.player.set_volume(self.settings.volume);
+        self.player.set_mute(self.settings.muted);
         Ok(())
     }
 
@@ -1155,7 +1173,17 @@ impl Engine {
             disliked: (self.played.iter().map(TrackId::from))
                 .filter(|id| self.disliked.contains(id))
                 .collect(),
-            account: self.account.as_ref().map(|a| a.name.clone()),
+            accounts: {
+                let bilibili = self.account.as_ref().map(|a| (Source::Bilibili, &a.name));
+                let youtube = self.browser.as_ref().map(|b| (Source::Youtube, b));
+                (bilibili.into_iter().chain(youtube))
+                    .map(|(source, name)| Account {
+                        source,
+                        name: name.clone(),
+                    })
+                    .collect()
+            },
+            browsers: self.backend.browsers(),
             login: self.login.as_ref().map(|(login, _)| login.clone()),
             settings: self.settings.clone(),
             timer: self.timer.map(|(end, total)| {
@@ -1177,22 +1205,14 @@ impl Engine {
 
     /// 频谱只在有人看、而且正在播放时计算。
     fn update_spectrum(&mut self) {
-        let want = self.playback == Playback::Playing && self.watchers.iter().any(|w| w.spectrum);
-        if want != self.spectrum_on
-            && let Some(player) = &self.player
-            && player.set_spectrum(want).is_ok()
-        {
-            self.spectrum_on = want;
-        }
+        self.spectrum_on =
+            self.playback == Playback::Playing && self.watchers.iter().any(|w| w.spectrum);
     }
 
     fn push_frame(&mut self) {
-        let Some(levels) = self.player.as_ref().and_then(Player::spectrum) else {
-            return;
-        };
         let frame = Push::Frame {
             position: self.now(),
-            levels: levels.to_vec(),
+            levels: self.player.spectrum().to_vec(),
         };
         self.watchers
             .retain(|w| !w.spectrum || w.sender.send(frame.clone()).is_ok());

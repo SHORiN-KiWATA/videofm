@@ -12,4 +12,5 @@ ybfm-core.workspace = true
 ybfm-daemon = { path = "../ybfm-daemon" }
 ybfm-gui = { path = "../ybfm-gui" }
 ybfm-ipc = { path = "../ybfm-ipc" }
+ybfm-player = { path = "../ybfm-player" }
 ybfm-source = { path = "../ybfm-source" }

@@ -34,6 +34,7 @@ impl std::error::Error for Error {}
 #[derive(Default)]
 pub struct Sources {
     bilibili: bilibili::Bilibili,
+    youtube: youtube::Youtube,
 }
 
 impl Sources {
@@ -41,13 +42,27 @@ impl Sources {
     pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
         match source {
             Source::Bilibili => self.bilibili.search(query, page),
-            Source::Youtube => youtube::search(query, page),
+            Source::Youtube => self.youtube.search(query, page),
         }
     }
 
     /// 之后用这个账号访问 Bilibili，`None` 为不登录。
     pub fn set_login(&self, cookie: Option<String>) {
         self.bilibili.set_login(cookie);
+    }
+
+    /// 之后用这个浏览器里的登录访问 YouTube，`None` 为不登录。
+    pub fn set_browser(&self, browser: Option<String>) {
+        self.youtube.set_browser(browser);
+    }
+
+    pub fn browsers(&self) -> Vec<String> {
+        youtube::browsers()
+    }
+
+    /// 浏览器里有没有登录 YouTube。
+    pub fn browser_logged_in(&self, browser: &str) -> Result<bool, Error> {
+        youtube::logged_in(browser)
     }
 
     pub fn login_start(&self) -> Result<Ticket, Error> {
@@ -66,7 +81,7 @@ impl Sources {
     pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         match track.source {
             Source::Bilibili => self.bilibili.resolve(track),
-            Source::Youtube => youtube::resolve(track),
+            Source::Youtube => self.youtube.resolve(track),
         }
     }
 }

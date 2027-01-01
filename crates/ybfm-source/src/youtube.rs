@@ -1,4 +1,5 @@
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use serde_json::Value;
 use ybfm_core::{Source, Track};
@@ -8,17 +9,108 @@ use crate::{Error, Stream};
 const PAGE_SIZE: u32 = 40;
 
 /// 直链常因缺少 YouTube 的验证令牌而返回 403，HLS 不需要，所以优先用它。
-const FORMAT: &str = "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=480]/bestaudio/best";
+const FORMAT: &str = "bestaudio[protocol^=m3u8]/bestaudio[ext=m4a]";
 
-pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
+/// 可以借用登录的浏览器，以及各自的数据目录（相对于用户目录）。
+const BROWSERS: [(&str, &[&str]); 7] = [
+    (
+        "Firefox",
+        &[
+            ".mozilla/firefox",
+            ".config/mozilla/firefox",
+            ".var/app/org.mozilla.firefox",
+        ],
+    ),
+    ("Chrome", &[".config/google-chrome"]),
+    ("Chromium", &[".config/chromium"]),
+    ("Edge", &[".config/microsoft-edge"]),
+    ("Brave", &[".config/BraveSoftware/Brave-Browser"]),
+    ("Vivaldi", &[".config/vivaldi"]),
+    ("Opera", &[".config/opera"]),
+];
+
+/// 本机有数据的浏览器。只看目录在不在，不读内容。
+pub fn browsers() -> Vec<String> {
+    let Some(home) = std::env::home_dir() else {
+        return Vec::new();
+    };
+    let found = |dirs: &[&str]| dirs.iter().any(|d| home.join(d).is_dir());
+    (BROWSERS.iter().filter(|(_, dirs)| found(dirs)))
+        .map(|(name, _)| (*name).to_owned())
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Youtube {
+    /// 使用哪个浏览器里的登录。登录信息由 yt-dlp 每次现取，我们不保存。
+    browser: Mutex<Option<String>>,
+}
+
+impl Youtube {
+    pub fn set_browser(&self, browser: Option<String>) {
+        *self.browser.lock().unwrap_or_else(|e| e.into_inner()) = browser;
+    }
+
+    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+        let browser = self.browser();
+        if browser.is_some()
+            && let Ok(list) = search(query, page, browser.as_deref())
+        {
+            return Ok(list);
+        }
+        search(query, page, None)
+    }
+
+    /// 取音频不需要登录，只有限制观看的视频才用，尽量少动用账号。
+    pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+        resolve(track, None).or_else(|e| match self.browser() {
+            Some(browser) => resolve(track, Some(&browser)).map_err(|_| e),
+            None => Err(e),
+        })
+    }
+
+    fn browser(&self) -> Option<String> {
+        let browser = self.browser.lock();
+        browser.unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// 浏览器里有没有登录 YouTube。查看订阅列表，只有登录后才看得到。
+pub fn logged_in(browser: &str) -> Result<bool, Error> {
+    if !BROWSERS.iter().any(|(name, _)| *name == browser) {
+        return Err(bad("不支持该浏览器"));
+    }
+    match run_logged(&["--flat-playlist", "-I", "1", ":ytsubs"], Some(browser)) {
+        // 登录失效时 yt-dlp 仍算成功，只给一条警告
+        Ok((_, log)) => Ok(!log.contains("no longer valid")),
+        Err(e) if e.0.contains("secretstorage") => Err(bad(&format!(
+            "读取 {browser} 的登录需要先安装 python-secretstorage"
+        ))),
+        Err(e) => {
+            let missing = [
+                "Login details",
+                "authentication",
+                "could not find",
+                "sign in",
+            ];
+            match missing.iter().any(|m| e.0.contains(m)) {
+                true => Ok(false),
+                false => Err(e),
+            }
+        }
+    }
+}
+
+fn search(query: &str, page: u32, browser: Option<&str>) -> Result<Vec<Track>, Error> {
     let end = page.max(1) * PAGE_SIZE;
-    let data = run(&[
+    let args = [
         "--flat-playlist",
         "--playlist-start",
         &(end - PAGE_SIZE + 1).to_string(),
         "--",
         &format!("ytsearch{end}:{query}"),
-    ])?;
+    ];
+    let data = run(&args, browser)?;
     Ok(data["entries"]
         .as_array()
         .into_iter()
@@ -27,8 +119,8 @@ pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
         .collect())
 }
 
-pub fn resolve(track: &Track) -> Result<Stream, Error> {
-    let data = run(&["--no-playlist", "-f", FORMAT, "--", &track.url])?;
+fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
+    let data = run(&["--no-playlist", "-f", FORMAT, "--", &track.url], browser)?;
     let url = data["url"]
         .as_str()
         .ok_or_else(|| bad("未能获取音频地址"))?;
@@ -74,15 +166,17 @@ fn bad(message: &str) -> Error {
     Error(format!("YouTube：{message}"))
 }
 
-fn run(args: &[&str]) -> Result<Value, Error> {
+fn run(args: &[&str], browser: Option<&str>) -> Result<Value, Error> {
+    run_logged(args, browser).map(|(data, _)| data)
+}
+
+/// 返回数据，以及 yt-dlp 的警告。
+fn run_logged(args: &[&str], browser: Option<&str>) -> Result<(Value, String), Error> {
+    let browser = browser.map(str::to_lowercase);
+    let login = (browser.iter()).flat_map(|b| ["--cookies-from-browser", b]);
     let output = Command::new("yt-dlp")
-        .args([
-            "--ignore-config",
-            "--no-warnings",
-            "--socket-timeout",
-            "10",
-            "-J",
-        ])
+        .args(["--ignore-config", "--socket-timeout", "10", "-J"])
+        .args(login)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -90,15 +184,19 @@ fn run(args: &[&str]) -> Result<Value, Error> {
             std::io::ErrorKind::NotFound => bad("未找到 yt-dlp，请先安装"),
             _ => bad(&e.to_string()),
         })?;
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
     if !output.status.success() {
-        let log = String::from_utf8_lossy(&output.stderr);
+        if log.contains("secretstorage not available") {
+            return Err(bad("secretstorage"));
+        }
         let line = log
             .lines()
             .rfind(|l| !l.trim().is_empty())
             .unwrap_or("yt-dlp 运行失败");
         return Err(bad(line.trim_start_matches("ERROR: ")));
     }
-    serde_json::from_slice(&output.stdout).map_err(|e| bad(&e.to_string()))
+    let data = serde_json::from_slice(&output.stdout).map_err(|e| bad(&e.to_string()))?;
+    Ok((data, log))
 }
 
 fn parse_track(item: &Value) -> Option<Track> {

@@ -1,4 +1,5 @@
-//! 扫码登录：在单独的线程里取二维码，再反复查询结果。
+//! 登录，在单独的线程里进行。Bilibili 是取二维码，再反复查询结果；
+//! YouTube 是核对浏览器里有没有登录。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,8 @@ pub enum Update {
     Code(String),
     Phase(LoginPhase),
     Done(Account),
+    /// 这个浏览器里有 YouTube 登录。
+    Browser(String),
 }
 
 /// 丢弃时停止。
@@ -28,12 +31,16 @@ pub struct Attempt(Arc<AtomicBool>);
 impl Attempt {
     pub fn start(
         backend: Arc<dyn Backend>,
+        browser: Option<String>,
         send: impl Fn(&Arc<AtomicBool>, Update) + Send + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         thread::spawn(move || {
-            let last = run(&*backend, &stopped, |update| send(&stopped, update));
+            let last = match browser {
+                Some(browser) => Some(check(&*backend, browser)),
+                None => scan(&*backend, &stopped, |update| send(&stopped, update)),
+            };
             if let Some(last) = last {
                 send(&stopped, last);
             }
@@ -53,7 +60,17 @@ impl Drop for Attempt {
     }
 }
 
-fn run(backend: &dyn Backend, stop: &AtomicBool, send: impl Fn(Update)) -> Option<Update> {
+fn check(backend: &dyn Backend, browser: String) -> Update {
+    Update::Phase(LoginPhase::Failed(
+        match backend.browser_logged_in(&browser) {
+            Ok(true) => return Update::Browser(browser),
+            Ok(false) => format!("未在 {browser} 中找到 YouTube 登录"),
+            Err(e) => e.0,
+        },
+    ))
+}
+
+fn scan(backend: &dyn Backend, stop: &AtomicBool, send: impl Fn(Update)) -> Option<Update> {
     let failed = |reason: String| Some(Update::Phase(LoginPhase::Failed(reason)));
     let ticket = match backend.login_start() {
         Ok(ticket) => ticket,

@@ -20,7 +20,7 @@ use cpui::{
 };
 use cpui_desktop::{Acquired, SingleInstance};
 use ybfm_core::protocol::{Details, Mode, Playback, Request, Status, TrackId};
-use ybfm_core::{Appearance, Settings, Track};
+use ybfm_core::{Appearance, Settings, Source, Track};
 
 use covers::Covers;
 use draw::{Bars, Glyph};
@@ -43,7 +43,7 @@ const HOLD: Duration = Duration::from_millis(400);
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Panel {
     Onboarding,
-    Login,
+    Login(Source),
     Search,
     History,
     Info,
@@ -116,7 +116,7 @@ pub struct Gui {
     guide_login: bool,
     /// 这次打开登录页之后，后台已经开始新的登录。
     login_started: bool,
-    login_hovered: bool,
+    login_hovered: Option<Source>,
     qr: Option<(String, login::Qr)>,
 
     folded: HashSet<String>,
@@ -219,7 +219,7 @@ impl Gui {
             details: HashMap::new(),
             guide_login: false,
             login_started: false,
-            login_hovered: false,
+            login_hovered: None,
             qr: None,
             folded: HashSet::new(),
             selecting: false,
@@ -390,7 +390,7 @@ impl Gui {
                 self.hovered_row = None;
             }
             Some(Panel::History) => self.hovered_row = None,
-            Some(Panel::Login) => {
+            Some(Panel::Login(_)) => {
                 self.qr = None;
                 self.send(Request::CancelLogin);
             }

@@ -40,11 +40,17 @@ pub enum Request {
         track: TrackId,
         on: bool,
     },
-    /// 开始扫码登录 Bilibili，进度见 [`Status::login`]。
-    Login,
+    /// 开始登录，进度见 [`Status::login`]。Bilibili 是扫码；
+    /// YouTube 是使用 `browser` 里已有的登录，取值见 [`Status::browsers`]。
+    Login {
+        source: Source,
+        browser: Option<String>,
+    },
     /// 结束登录流程，不影响已经登录的账号。
     CancelLogin,
-    Logout,
+    Logout {
+        source: Source,
+    },
     /// 收藏或取消收藏当前歌曲。
     ToggleFavorite,
     RemoveFavorites {
@@ -123,9 +129,18 @@ pub enum Mode {
     Favorites { group: Option<String> },
 }
 
-/// 正在进行的扫码登录。
+/// 已登录的账号。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub source: Source,
+    /// Bilibili 是账号名，YouTube 是浏览器名。
+    pub name: String,
+}
+
+/// 正在进行的登录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Login {
+    pub source: Source,
     /// 二维码的内容，取到之前为空。
     pub url: String,
     pub phase: LoginPhase,
@@ -163,9 +178,11 @@ pub struct Status {
     /// `played` 里标记为不感兴趣的。
     #[serde(default)]
     pub disliked: Vec<TrackId>,
-    /// 已登录的 Bilibili 账号名。
     #[serde(default)]
-    pub account: Option<String>,
+    pub accounts: Vec<Account>,
+    /// 本机能用来登录 YouTube 的浏览器。
+    #[serde(default)]
+    pub browsers: Vec<String>,
     #[serde(default)]
     pub login: Option<Login>,
     pub settings: Settings,
@@ -173,4 +190,11 @@ pub struct Status {
     pub timer: Option<(u32, u32)>,
     /// 最近一次出错的说明，恢复播放后清空。
     pub error: Option<String>,
+}
+
+impl Status {
+    pub fn account(&self, source: Source) -> Option<&str> {
+        let account = self.accounts.iter().find(|a| a.source == source)?;
+        Some(&account.name)
+    }
 }

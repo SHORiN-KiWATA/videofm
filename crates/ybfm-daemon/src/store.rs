@@ -22,6 +22,7 @@ pub struct Store {
     played: PathBuf,
     disliked: PathBuf,
     account: PathBuf,
+    browser: PathBuf,
 }
 
 impl Store {
@@ -33,6 +34,7 @@ impl Store {
             played: data_dir.join("played.json"),
             disliked: data_dir.join("disliked.json"),
             account: data_dir.join("bilibili.json"),
+            browser: data_dir.join("youtube.json"),
         }
     }
 
@@ -72,10 +74,19 @@ impl Store {
     pub fn save_account(&self, account: Option<&Account>) -> io::Result<()> {
         match account {
             Some(account) => write_with(&self.account, account, true),
-            None => match fs::remove_file(&self.account) {
-                Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            },
+            None => remove(&self.account),
+        }
+    }
+
+    /// 用哪个浏览器里的 YouTube 登录。
+    pub fn load_browser(&self) -> io::Result<Option<String>> {
+        read(&self.browser)
+    }
+
+    pub fn save_browser(&self, browser: Option<&str>) -> io::Result<()> {
+        match browser {
+            Some(browser) => write(&self.browser, browser),
+            None => remove(&self.browser),
         }
     }
 
@@ -85,6 +96,13 @@ impl Store {
 
     pub fn save_favorites(&self, favorites: &[Favorite]) -> io::Result<()> {
         write(&self.favorites, favorites)
+    }
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

@@ -10,7 +10,7 @@ use std::{env, fs, io, process, thread};
 use cpui::Key;
 use cpui_test::{Harness, Role, Setup};
 use ybfm_core::protocol::{
-    Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status,
+    Account, Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status,
 };
 use ybfm_core::{Appearance, Favorite, Settings, Source, Track};
 use ybfm_gui::{Gui, HEIGHT, WIDTH};
@@ -90,7 +90,8 @@ fn status() -> Status {
         searches: vec!["日文 原版 起风了".into(), "周杰伦".into(), "lofi".into()],
         played: favorites_order.clone(),
         disliked: vec![(&favorites_order[1]).into()],
-        account: None,
+        accounts: Vec::new(),
+        browsers: vec!["Firefox".into(), "Chrome".into(), "Chromium".into()],
         login: None,
         settings: Settings {
             onboarded: true,
@@ -194,11 +195,16 @@ impl Test {
             .collect()
     }
 
-    fn login(&mut self, phase: Option<LoginPhase>, account: Option<&str>) {
+    fn login(&mut self, source: Source, phase: Option<LoginPhase>, account: Option<&str>) {
         {
             let status = &mut self.fake.lock().unwrap().status;
-            status.account = account.map(Into::into);
+            status.accounts.retain(|a| a.source != source);
+            status.accounts.extend(account.map(|name| Account {
+                source,
+                name: name.into(),
+            }));
             status.login = phase.map(|phase| Login {
+                source,
                 url: "https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&callback=close&qrcode_key=ed42864bb601c9dc6a0c429595dad522&from=".into(),
                 phase,
             });
@@ -422,23 +428,23 @@ fn settings() {
 fn logging_in_from_settings() {
     let mut t = Test::new("login", status());
     open_menu(&mut t, "设置");
-    t.click("登录");
+    t.click("登录 Bilibili");
     t.sent(&["\"login\""]);
-    t.login(Some(LoginPhase::Expired), None);
+    t.login(Source::Bilibili, Some(LoginPhase::Expired), None);
     t.shot("login-expired");
     t.click("刷新二维码");
     t.sent(&["\"login\""]);
     t.click("关闭");
     t.sent(&["cancel_login"]);
 
-    t.login(None, Some("小明"));
+    t.login(Source::Bilibili, None, Some("小明"));
     t.shot("settings-account");
-    t.ui.hover(Role::Button, "已登录");
+    t.ui.hover(Role::Button, "已登录 Bilibili");
     t.run(200);
     t.shot("settings-switch");
     // 上一次登录成功的状态还在时，不能一打开就关掉
-    t.login(Some(LoginPhase::Done), Some("小明"));
-    t.click("切换登录");
+    t.login(Source::Bilibili, Some(LoginPhase::Done), Some("小明"));
+    t.click("切换登录 Bilibili");
     t.sent(&["\"login\""]);
     assert!(t.has("登录 Bilibili"));
     t.click("退出登录");
@@ -504,16 +510,31 @@ fn first_use() {
     t.click("下一步");
     t.shot("onboarding-login");
     assert!(t.ui.find(Role::Button, "跳过").is_some());
-    t.click("登录");
+    t.click("登录 Bilibili");
     t.sent(&["\"login\""]);
-    t.login(Some(LoginPhase::Waiting), None);
+    t.login(Source::Bilibili, Some(LoginPhase::Waiting), None);
     t.shot("login");
-    t.login(Some(LoginPhase::Scanned), None);
+    t.login(Source::Bilibili, Some(LoginPhase::Scanned), None);
     t.shot("login-scanned");
-    t.login(Some(LoginPhase::Done), Some("小明"));
+    t.login(Source::Bilibili, Some(LoginPhase::Done), Some("小明"));
     t.sent(&["cancel_login"]);
-    t.login(None, Some("小明"));
+    t.login(Source::Bilibili, None, Some("小明"));
     assert!(t.ui.find(Role::Button, "跳过").is_none());
+    t.click("登录 YouTube");
+    assert_eq!(t.requests().len(), 0, "先选浏览器");
+    t.shot("login-youtube");
+    t.click("使用 Firefox");
+    t.sent(&["\"login\"", "youtube", "Firefox"]);
+    t.login(Source::Youtube, Some(LoginPhase::Preparing), None);
+    let failed = LoginPhase::Failed("未在 Firefox 中找到 YouTube 登录".into());
+    t.login(Source::Youtube, Some(failed), None);
+    t.shot("login-youtube-failed");
+    t.click("使用 Chrome");
+    t.sent(&["Chrome"]);
+    t.login(Source::Youtube, Some(LoginPhase::Preparing), None);
+    t.login(Source::Youtube, Some(LoginPhase::Done), Some("Chrome"));
+    t.sent(&["cancel_login"]);
+    t.login(Source::Youtube, None, Some("Chrome"));
     t.shot("onboarding-done");
     t.click("下一步");
     t.sent(&["\"onboarded\":true"]);

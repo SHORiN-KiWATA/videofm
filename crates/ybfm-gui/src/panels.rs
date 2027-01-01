@@ -23,7 +23,8 @@ impl Gui {
     pub(crate) fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
         let title = match panel {
             Panel::Onboarding => return self.onboarding(ui),
-            Panel::Login => "登录 Bilibili",
+            Panel::Login(Source::Bilibili) => "登录 Bilibili",
+            Panel::Login(Source::Youtube) => "登录 YouTube",
             Panel::Search => "搜索",
             Panel::History => "播放历史",
             Panel::Info => "视频信息",
@@ -50,7 +51,7 @@ impl Gui {
         match panel {
             Panel::Onboarding => {}
             Panel::Search => ui.column().fill().px(12).children(|ui| self.search(ui)),
-            Panel::Login => self.login(ui),
+            Panel::Login(source) => self.login(ui, source),
             Panel::History => self.history(ui),
             Panel::Info => self.info(ui),
             Panel::Favorites => self.favorites(ui),
@@ -92,7 +93,14 @@ impl Gui {
                     });
                     ui.column().w_fill().mt(28).gap(10).children(|ui| {
                         if login {
-                            self.account_card(ui);
+                            let settings = &self.status().settings;
+                            let (bilibili, youtube) = (settings.bilibili, settings.youtube);
+                            if bilibili {
+                                self.account_card(ui, Source::Bilibili, "使用手机客户端扫码登录");
+                            }
+                            if youtube {
+                                self.account_card(ui, Source::Youtube, "使用浏览器中已有的登录");
+                            }
                         } else {
                             self.source_card(ui, Source::Bilibili, "华语、ACG 和翻唱内容较多");
                             self.source_card(ui, Source::Youtube, "全球音乐内容，需要安装 yt-dlp");
@@ -102,12 +110,12 @@ impl Gui {
                 let status = self.status();
                 let settings = &status.settings;
                 let ready = settings.bilibili || settings.youtube;
-                // 目前只有 Bilibili 可以登录
-                let more = !login && settings.bilibili;
-                let label = match login {
-                    true if status.account.is_none() => "跳过",
-                    false if !more => "开始使用",
-                    _ => "下一步",
+                let logged_in = (settings.bilibili && status.account(Source::Bilibili).is_some())
+                    || (settings.youtube && status.account(Source::Youtube).is_some());
+                let label = if login && !logged_in {
+                    "跳过"
+                } else {
+                    "下一步"
                 };
                 let next = ui.button(label).large().disabled(!ready);
                 let next = if label == "跳过" {
@@ -118,7 +126,7 @@ impl Gui {
                 if !next.clicked() {
                     return;
                 }
-                if more {
+                if !login {
                     self.guide_login = true;
                     return;
                 }
@@ -132,19 +140,19 @@ impl Gui {
             });
     }
 
-    fn account_card(&mut self, ui: &mut Ui<'_>) {
+    fn account_card(&mut self, ui: &mut Ui<'_>, source: Source, about: &str) {
         let look = self.look;
-        let account = self.status().account.clone();
+        let account = self.status().account(source).map(str::to_owned);
         let background = match account {
             Some(_) => look.accent_soft,
             None => look.fill,
         };
         let card = ui.row().w_fill().p(14).gap(12).rounded(14).bg(background);
         card.children(|ui| {
-            badge(ui, Source::Bilibili);
+            badge(ui, source);
             ui.column().w_fill().gap(1).children(|ui| {
-                ui.text(Source::Bilibili.label()).font_semibold();
-                let about = account.as_deref().unwrap_or("使用手机客户端扫码登录");
+                ui.text(source.label()).font_semibold();
+                let about = account.as_deref().unwrap_or(about);
                 ui.text(about).text_size(12).muted().w_fill().truncate();
             });
             if account.is_some() {
@@ -156,8 +164,12 @@ impl Gui {
                         look.accent,
                     );
                 });
-            } else if ui.button("登录").clicked() {
-                self.open_login();
+            } else {
+                let button = ui.button("登录");
+                let button = button.aria_label(format!("登录 {}", source.label()));
+                if button.clicked() {
+                    self.open_login(source);
+                }
             }
         });
     }
@@ -913,7 +925,7 @@ impl Gui {
                         let mut row = Rows::new(look);
                         row.show(ui, "版本", env!("CARGO_PKG_VERSION"));
                         row.show(ui, "界面框架", "CPUI");
-                        row.show(ui, "播放组件", "mpv");
+                        row.show(ui, "播放组件", "Symphonia");
                         row.show(ui, "AI 使用说明", "ybfm guide");
                         row.show(ui, "封面缓存", &folder);
                     });

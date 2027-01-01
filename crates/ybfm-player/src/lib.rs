@@ -7,6 +7,8 @@ mod decode;
 mod layout;
 mod net;
 mod output;
+#[cfg(target_os = "linux")]
+mod pulse;
 mod shared;
 mod spectrum;
 mod worker;
@@ -30,6 +32,8 @@ pub enum Event {
     /// 自然播完。
     Finished(Entry),
     Failed(Entry, String),
+    /// 声音设备用不了，与歌曲无关。
+    NoOutput(Entry, String),
 }
 
 #[derive(Debug, Clone)]
@@ -106,10 +110,9 @@ impl Player {
         self.shared.changed.notify_all();
     }
 
-    /// 播放到第几秒。没有在播时为 `None`。
-    pub fn position(&self) -> Option<f64> {
-        let state = self.shared.lock();
-        state.task.as_ref().map(|_| state.position())
+    /// 播放到第几秒。播完或出错之后停在最后的位置。
+    pub fn position(&self) -> f64 {
+        self.shared.lock().position()
     }
 
     /// 实际时长，单位秒。开始播放之后才知道。

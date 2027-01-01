@@ -48,18 +48,26 @@ impl Qr {
 }
 
 impl Gui {
-    pub(crate) fn open_login(&mut self) {
+    pub(crate) fn open_login(&mut self, source: Source) {
+        // YouTube 要先选浏览器
+        if source == Source::Bilibili {
+            self.start_login(source, None);
+        }
+        self.open(Panel::Login(source));
+    }
+
+    fn start_login(&mut self, source: Source, browser: Option<String>) {
         self.login_started = false;
-        self.send(Request::Login);
-        self.open(Panel::Login);
+        self.send(Request::Login { source, browser });
     }
 
     /// 登录成功后自动关掉登录页。
     pub(crate) fn follow_login(&mut self, ui: &mut Ui<'_>) {
-        if self.panels.last() != Some(&Panel::Login) {
+        let Some(&Panel::Login(source)) = self.panels.last() else {
             return;
-        }
-        let phase = self.status().login.as_ref().map(|l| &l.phase);
+        };
+        let login = self.status().login.as_ref();
+        let phase = login.filter(|l| l.source == source).map(|l| &l.phase);
         match phase {
             // 可能是上一次登录留下的
             Some(LoginPhase::Done) if self.login_started => {
@@ -74,8 +82,81 @@ impl Gui {
         }
     }
 
-    pub(crate) fn login(&mut self, ui: &mut Ui<'_>) {
-        let login = self.status().login.clone().filter(|_| self.login_started);
+    pub(crate) fn login(&mut self, ui: &mut Ui<'_>, source: Source) {
+        match source {
+            Source::Bilibili => self.scan(ui),
+            Source::Youtube => self.browsers(ui),
+        }
+    }
+
+    /// 从本机的浏览器里选一个，用它已有的 YouTube 登录。
+    fn browsers(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let status = self.status();
+        let browsers = status.browsers.clone();
+        let current = status.account(Source::Youtube).map(str::to_owned);
+        let phase = (status.login.clone())
+            .filter(|l| l.source == Source::Youtube && self.login_started)
+            .map(|l| l.phase);
+        let busy = phase == Some(LoginPhase::Preparing);
+        ui.column().fill().px(12).gap(14).children(|ui| {
+            let about = "选择已登录 YouTube 的浏览器。YBFM 只记录浏览器名，\
+                         登录信息由 yt-dlp 每次从浏览器读取。";
+            ui.text(about).line_height(20).muted().w_fill();
+            let warning = "YouTube 可能限制用于第三方工具的账号，建议使用小号。";
+            let warning = ui.text(warning).text_size(12).line_height(18).w_fill();
+            warning.text_color(look.danger);
+            if browsers.is_empty() {
+                ui.text("未找到支持的浏览器").font_medium();
+            }
+            ui.column().w_fill().gap(8).children(|ui| {
+                for browser in browsers {
+                    let used = current.as_ref() == Some(&browser);
+                    let background = if used { look.accent_soft } else { look.fill };
+                    let row = ui.row().w_fill().h(48).px(14).gap(12).rounded(12);
+                    row.bg(background).justify_between().children(|ui| {
+                        ui.text(&browser).font_medium();
+                        let label = if used { "重新检查" } else { "使用" };
+                        let button = ui.button(label).small().disabled(busy);
+                        if button.aria_label(format!("{label} {browser}")).clicked() {
+                            self.start_login(Source::Youtube, Some(browser.clone()));
+                        }
+                    });
+                }
+            });
+            match &phase {
+                Some(LoginPhase::Preparing) => {
+                    ui.text("正在检查浏览器中的登录…").muted();
+                }
+                Some(LoginPhase::Failed(reason)) => {
+                    let text = ui.text(reason).line_height(20).w_fill();
+                    text.text_color(look.danger);
+                }
+                _ => {}
+            }
+            if current.is_some() {
+                self.logout_row(ui, Source::Youtube);
+            }
+        });
+    }
+
+    fn logout_row(&mut self, ui: &mut Ui<'_>, source: Source) {
+        let Some(name) = self.status().account(source).map(str::to_owned) else {
+            return;
+        };
+        ui.row().gap(8).items_center().children(|ui| {
+            let text = ui.text(format_args!("当前账号：{name}"));
+            text.text_size(12).muted();
+            if ui.button("退出登录").ghost().small().clicked() {
+                self.send(Request::Logout { source });
+                self.close();
+            }
+        });
+    }
+
+    fn scan(&mut self, ui: &mut Ui<'_>) {
+        let login = (self.status().login.clone())
+            .filter(|l| l.source == Source::Bilibili && self.login_started);
         let (url, phase) = match login {
             Some(login) => (login.url, login.phase),
             None => (String::new(), LoginPhase::Preparing),
@@ -95,7 +176,6 @@ impl Gui {
         };
         let stopped = matches!(phase, LoginPhase::Expired | LoginPhase::Failed(_));
         let faded = stopped || phase == LoginPhase::Scanned;
-        let account = self.status().account.clone();
         ui.column().fill().pb(40).center().gap(18).children(|ui| {
             let frame = ui.row().size(SIZE, SIZE).rounded(14).center();
             frame.bg(WHITE).children(|ui| {
@@ -113,41 +193,31 @@ impl Gui {
             if stopped {
                 let again = ui.button("刷新二维码").primary().icon(IconName::Refresh);
                 if again.clicked() {
-                    self.login_started = false;
-                    self.send(Request::Login);
+                    self.start_login(Source::Bilibili, None);
                 }
             }
-            if let Some(name) = account {
-                ui.row().gap(8).items_center().children(|ui| {
-                    let text = ui.text(format_args!("当前账号：{name}"));
-                    text.text_size(12).muted();
-                    if ui.button("退出登录").ghost().small().clicked() {
-                        self.send(Request::Logout);
-                        self.close();
-                    }
-                });
-            }
+            self.logout_row(ui, Source::Bilibili);
         });
     }
 
     /// 未登录时是「登录」，已登录时移上去变成「切换登录」。
     pub(crate) fn login_button(&mut self, ui: &mut Ui<'_>, source: Source) {
-        if source != Source::Bilibili {
-            return;
-        }
-        let label = match (&self.status().account, self.login_hovered) {
+        let hovered = self.login_hovered == Some(source);
+        let label = match (self.status().account(source), hovered) {
             (None, _) => "登录",
             (Some(_), false) => "已登录",
             (Some(_), true) => "切换登录",
         };
-        let button = ui.button(label).small().w(76).response();
-        if button.hovered() != self.login_hovered {
-            self.login_hovered = button.hovered();
+        let button = ui.button(label).small().w(76);
+        let button = button.aria_label(format!("{label} {}", source.label()));
+        let button = button.response();
+        if button.hovered() != hovered {
+            self.login_hovered = button.hovered().then_some(source);
             ui.request_repaint();
         }
         if button.clicked() {
-            self.login_hovered = false;
-            self.open_login();
+            self.login_hovered = None;
+            self.open_login(source);
         }
     }
 }

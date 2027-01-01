@@ -1,4 +1,4 @@
-//! 用假的音源和真实的 mpv 测试引擎，声音输出到空设备。
+//! 用假的音源和真实的播放器测试引擎，声音输出到空设备。
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -9,35 +9,8 @@ use std::time::{Duration, Instant};
 use ybfm_core::protocol::{LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId};
 use ybfm_core::{EndBehavior, FavMode, Source, Track};
 use ybfm_daemon::{Backend, Engine, Handle, Store};
+use ybfm_player::Output;
 use ybfm_source::{Error, Poll, Stream, Ticket};
-
-/// 生成一段 440 Hz 的 WAV，返回路径。
-fn tone(millis: u32) -> String {
-    const RATE: u32 = 8000;
-    let path = std::env::temp_dir().join(format!("ybfm-tone-{millis}-{}.wav", std::process::id()));
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = LOCK.lock();
-    if !path.exists() {
-        let count = RATE * millis / 1000;
-        let mut wav = Vec::new();
-        wav.extend(b"RIFF");
-        wav.extend((36 + count * 2).to_le_bytes());
-        wav.extend(b"WAVEfmt ");
-        wav.extend(16u32.to_le_bytes());
-        wav.extend([1, 0, 1, 0]);
-        wav.extend(RATE.to_le_bytes());
-        wav.extend((RATE * 2).to_le_bytes());
-        wav.extend([2, 0, 16, 0]);
-        wav.extend(b"data");
-        wav.extend((count * 2).to_le_bytes());
-        for i in 0..count {
-            let angle = i as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU;
-            wav.extend(((angle.sin() * 12000.0) as i16).to_le_bytes());
-        }
-        std::fs::write(&path, wav).unwrap();
-    }
-    path.to_str().unwrap().to_owned()
-}
 
 /// 关键词就是剧本：`短` 每首半秒，`坏` 全部放不了，`空` 搜不到，`断网` 搜索出错。
 #[derive(Default)]
@@ -45,6 +18,7 @@ struct Fake {
     searches: AtomicU32,
     polls: AtomicU32,
     login: Mutex<Option<String>>,
+    browser: Mutex<Option<String>>,
 }
 
 impl Backend for Fake {
@@ -86,17 +60,31 @@ impl Backend for Fake {
         Ok((cookie == "SESSDATA=good").then(|| "小明".into()))
     }
 
+    fn set_browser(&self, browser: Option<String>) {
+        *self.browser.lock().unwrap() = browser;
+    }
+
+    fn browsers(&self) -> Vec<String> {
+        vec!["Firefox".into(), "Chrome".into()]
+    }
+
+    fn browser_logged_in(&self, browser: &str) -> Result<bool, Error> {
+        Ok(browser == "Firefox")
+    }
+
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
-        let millis = if track.title.starts_with('短') {
-            500
-        } else {
-            60_000
+        let name = match track.title.starts_with('短') {
+            true => "short",
+            false => "long",
         };
         if track.title.starts_with('坏') {
             return Err(Error("视频不见了".into()));
         }
         Ok(Stream {
-            url: tone(millis),
+            url: format!(
+                "{}/../ybfm-player/tests/media/{name}.m4a",
+                env!("CARGO_MANIFEST_DIR")
+            ),
             headers: Vec::new(),
             quality: "测试音质".into(),
             description: "简介".into(),
@@ -121,8 +109,7 @@ impl Rig {
     fn open(dir: PathBuf) -> Self {
         let backend = Arc::new(Fake::default());
         let store = Store::new(&dir, &dir);
-        let (engine, handle) =
-            Engine::new(backend.clone(), store, vec!["--ao=null".into()]).unwrap();
+        let (engine, handle) = Engine::new(backend.clone(), store, Output::Null).unwrap();
         Self {
             handle,
             dir,
@@ -463,13 +450,16 @@ fn history_is_in_order_and_kept() {
 #[test]
 fn logs_in_by_scanning() {
     let mut rig = Rig::new("login");
-    rig.ask(Request::Login);
+    rig.ask(Request::Login {
+        source: Source::Bilibili,
+        browser: None,
+    });
     let phase = |s: &Status| s.login.as_ref().map(|l| l.phase.clone());
     let status = rig.until("二维码", |s| phase(s) == Some(LoginPhase::Waiting));
     assert_eq!(status.login.unwrap().url, "https://qr");
     rig.until("扫码", |s| phase(s) == Some(LoginPhase::Scanned));
     let status = rig.until("登录", |s| phase(s) == Some(LoginPhase::Done));
-    assert_eq!(status.account.as_deref(), Some("小明"));
+    assert_eq!(status.account(Source::Bilibili), Some("小明"));
     assert!(!serde_json::to_string(&status).unwrap().contains("SESSDATA"));
     assert_eq!(rig.ask(Request::CancelLogin).login, None);
     rig.close();
@@ -478,9 +468,10 @@ fn logs_in_by_scanning() {
     let mode = std::os::unix::fs::PermissionsExt::mode(&file.metadata().unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
     let again = Rig::open(rig.dir.clone());
-    assert!(again.ask(Request::Status).account.is_some());
+    assert!(again.ask(Request::Status).accounts.len() == 1);
     assert!(again.backend.login.lock().unwrap().is_some());
-    assert_eq!(again.ask(Request::Logout).account, None);
+    let source = Source::Bilibili;
+    assert!(again.ask(Request::Logout { source }).accounts.is_empty());
     assert!(again.backend.login.lock().unwrap().is_none());
     assert!(!file.exists());
 }
@@ -495,6 +486,40 @@ fn notices_an_expired_login() {
     )
     .unwrap();
     let rig = Rig::open(dir);
-    let status = rig.until("过期", |s| s.account.is_none());
+    let status = rig.until("过期", |s| s.accounts.is_empty());
     assert!(status.error.unwrap().contains("过期"));
+}
+
+#[test]
+fn uses_the_login_of_a_browser() {
+    let mut rig = Rig::new("browser");
+    let source = Source::Youtube;
+    let login = |rig: &Rig, browser: &str| {
+        rig.ask(Request::Login {
+            source,
+            browser: Some(browser.into()),
+        });
+    };
+    let phase = |s: &Status| s.login.as_ref().map(|l| l.phase.clone());
+    login(&rig, "Chrome");
+    rig.until(
+        "失败",
+        |s| matches!(phase(s), Some(LoginPhase::Failed(e)) if e.contains("Chrome")),
+    );
+    assert!(rig.ask(Request::Status).accounts.is_empty());
+    login(&rig, "Firefox");
+    let status = rig.until("登录", |s| phase(s) == Some(LoginPhase::Done));
+    assert_eq!(status.account(source), Some("Firefox"));
+    rig.close();
+
+    let again = Rig::open(rig.dir.clone());
+    assert_eq!(again.ask(Request::Status).account(source), Some("Firefox"));
+    assert!(again.backend.browser.lock().unwrap().is_some());
+    assert!(again.ask(Request::Logout { source }).accounts.is_empty());
+    assert!(again.backend.browser.lock().unwrap().is_none());
+    let bare = Request::Login {
+        source,
+        browser: None,
+    };
+    assert!(matches!(again.handle.request(bare), Response::Error(_)));
 }
