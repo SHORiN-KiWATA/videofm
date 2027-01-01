@@ -1,12 +1,14 @@
 //! 与后台的连接。网络和等待都在别的线程，界面只收消息。
 
-use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
+use crate::covers;
 use cpui::Waker;
 use ybfm_core::Source;
 use ybfm_core::Track;
@@ -24,6 +26,8 @@ pub enum Event {
     Details(TrackId, Result<Details, String>),
     /// 第几次搜索、哪个音源、第几页的结果。
     Results(u64, Source, u32, Result<Vec<Track>, String>),
+    /// 封面保存到了哪里。
+    Saved(Result<PathBuf, String>),
     Error(String),
 }
 
@@ -194,6 +198,23 @@ impl Link {
                 Ok(_) => Err("后台返回了无效数据".into()),
             };
             Event::Results(serial, source, page, result)
+        });
+    }
+
+    /// 保存原图，不经过后台。
+    pub fn save_cover(&self, url: String, path: PathBuf) {
+        let (sender, waker) = (self.sender.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let result = covers::download(&url)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| {
+                    let folder = path.parent().unwrap_or(&path);
+                    fs::create_dir_all(folder)
+                        .and_then(|()| fs::write(&path, bytes))
+                        .map_err(|e| e.to_string())
+                });
+            let _ = sender.send(Event::Saved(result.map(|()| path)));
+            waker.wake();
         });
     }
 

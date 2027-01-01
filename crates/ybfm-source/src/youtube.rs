@@ -1,10 +1,12 @@
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use serde_json::Value;
 use ybfm_core::{Source, Track};
 
-use crate::{Error, Stream};
+use crate::download::{self, Progress};
+use crate::{Error, Stream, Video};
 
 const PAGE_SIZE: u32 = 40;
 
@@ -63,9 +65,27 @@ impl Youtube {
 
     /// 取音频不需要登录，只有限制观看的视频才用，尽量少动用账号。
     pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
-        resolve(track, None).or_else(|e| match self.browser() {
-            Some(browser) => resolve(track, Some(&browser)).map_err(|_| e),
-            None => Err(e),
+        self.attempt(|browser| resolve(track, browser))
+    }
+
+    pub fn video(&self, track: &Track) -> Result<Video, Error> {
+        self.attempt(|browser| video(track, browser))
+    }
+
+    pub fn download(
+        &self,
+        track: &Track,
+        path: &Path,
+        progress: Progress<'_>,
+    ) -> Result<(), Error> {
+        self.attempt(|browser| download(track, path, progress, browser))
+    }
+
+    /// 先不登录，不行再用账号试一次。
+    fn attempt<T>(&self, run: impl Fn(Option<&str>) -> Result<T, Error>) -> Result<T, Error> {
+        run(None).or_else(|e| match self.browser() {
+            Some(browser) if e.0 != "已取消" => run(Some(&browser)).map_err(|_| e),
+            _ => Err(e),
         })
     }
 
@@ -160,6 +180,60 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
             .trim()
             .to_owned(),
         parts: Vec::new(),
+    })
+}
+
+/// HLS 的优先，直链常常返回 403。
+const VIDEO: &str = "bv*[protocol^=m3u8][height<=1080][vcodec^=avc]+ba[protocol^=m3u8]/\
+                     bv*[protocol^=m3u8][height<=1080]+ba[protocol^=m3u8]/\
+                     b[height<=1080]/bv*[height<=1080]+ba";
+
+fn video(track: &Track, browser: Option<&str>) -> Result<Video, Error> {
+    let data = run(&["--no-playlist", "-f", VIDEO, "--", &track.url], browser)?;
+    let (picture, sound) = match data["requested_formats"].as_array().map(Vec::as_slice) {
+        Some([picture, sound, ..]) => (picture, Some(sound)),
+        _ => (&data, None),
+    };
+    let url = |f: &Value| f["url"].as_str().map(str::to_owned);
+    let side = |name| picture[name].as_u64().unwrap_or(0) as u32;
+    Ok(Video {
+        url: url(picture).ok_or_else(|| bad("未能获取视频地址"))?,
+        audio: sound.and_then(url),
+        headers: (picture["http_headers"].as_object().into_iter().flatten())
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect(),
+        size: (side("width"), side("height")),
+        duration: data["duration"].as_f64().unwrap_or(0.0),
+        chat: None,
+    })
+}
+
+fn download(
+    track: &Track,
+    path: &Path,
+    progress: Progress<'_>,
+    browser: Option<&str>,
+) -> Result<(), Error> {
+    let part = download::partial(path);
+    let mut command = Command::new("yt-dlp");
+    command.args(["--ignore-config", "--socket-timeout", "10", "--no-playlist"]);
+    command.args(["-q", "--progress", "--newline", "--force-overwrites"]);
+    command.args(["--progress-template", "download:%(progress._percent_str)s"]);
+    command.args(["--merge-output-format", "mp4", "-f", VIDEO]);
+    if let Some(browser) = browser {
+        command.args(["--cookies-from-browser", &browser.to_lowercase()]);
+    }
+    // 路径里的百分号会被当成模板
+    let output = part.to_string_lossy().replace('%', "%%");
+    command.args(["-o", &output, "--", &track.url]);
+    // 先下载画面，再下载声音，各自从 0 到 100
+    let (mut last, mut sound) = (0.0, false);
+    download::run(command, "yt-dlp", &part, path, |line| {
+        let done = line.trim().strip_suffix('%')?.trim().parse::<f32>().ok()? / 100.0;
+        sound |= done + 0.5 < last;
+        last = done;
+        let total = if sound { 0.9 + done * 0.1 } else { done * 0.9 };
+        Some(progress(total.clamp(0.0, 0.99)))
     })
 }
 

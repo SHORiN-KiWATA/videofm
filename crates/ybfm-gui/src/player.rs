@@ -6,6 +6,7 @@ use ybfm_core::{Source, format_time};
 
 use crate::draw::{self, Glyph};
 use crate::look::{BILIBILI, BLACK, WHITE, YOUTUBE};
+use crate::save::{CoverAction, cover_menu};
 use crate::{Gui, HOLD, IconButton, MAX_CONTENT, Panel, activated, knob};
 
 const VINYL: f32 = 204.0;
@@ -40,6 +41,8 @@ impl Frame {
 
 impl Gui {
     pub(crate) fn player(&mut self, ui: &mut Ui<'_>) {
+        let track = self.status().track.clone();
+        let mut action = None;
         let frame = Frame::new(ui.window_size());
         ui.column()
             .absolute()
@@ -53,9 +56,17 @@ impl Gui {
                     let art = ui.column().size(frame.width, frame.art).center();
                     art.children(|ui| {
                         if show_cover {
-                            self.cover(ui, frame)
+                            action = self.cover(ui, frame);
                         } else {
-                            self.vinyl(ui, frame.art.min(MAX_VINYL))
+                            let side = frame.art.min(MAX_VINYL);
+                            ui.stack().size(side, side).children(|ui| {
+                                self.vinyl(ui, side);
+                                if let Some(track) = &track {
+                                    ui.row().absolute().inset(0).children(|ui| {
+                                        action = self.cover_button(ui, track, (side, side), 56.0);
+                                    });
+                                }
+                            });
                         }
                     });
                     self.titles(ui, frame);
@@ -65,6 +76,9 @@ impl Gui {
                     self.transport(ui, frame);
                 });
             });
+        if let (Some(track), Some(action)) = (track, action) {
+            self.cover_action(ui, &track, action);
+        }
     }
 
     fn drag_strip(&mut self, ui: &mut Ui<'_>) {
@@ -97,7 +111,8 @@ impl Gui {
             });
     }
 
-    fn cover(&mut self, ui: &mut Ui<'_>, frame: Frame) {
+    fn cover(&mut self, ui: &mut Ui<'_>, frame: Frame) -> Option<CoverAction> {
+        let mut action = None;
         let (look, tint) = (self.look, self.tint);
         let source = self.status().track.as_ref().map(|t| t.source);
         let cover = self.current_cover();
@@ -145,7 +160,13 @@ impl Gui {
                             .text_color(WHITE);
                     });
             }
+            if let Some(track) = self.status().track.clone() {
+                ui.row().absolute().inset(0).children(|ui| {
+                    action = self.cover_button(ui, &track, (w, h), 56.0);
+                });
+            }
         });
+        action
     }
 
     fn vinyl(&mut self, ui: &mut Ui<'_>, side: f32) {
@@ -306,11 +327,17 @@ impl Gui {
     fn menu(&mut self, ui: &mut Ui<'_>) {
         let more = IconButton::new(&self.look, Glyph::MenuDots, "更多").show(ui, &self.look);
         let timer = self.status().timer;
-        let mut chosen = None;
+        let status = self.status();
+        let track = status.track.clone();
+        let (mut chosen, mut action) = (None, None);
         ui.dropdown_menu(&more)
             .side(Side::Top)
             .align(Align::End)
             .children(|ui| {
+                if let Some(track) = &track {
+                    action = cover_menu(ui, status, track);
+                    ui.menu_separator();
+                }
                 let mut item = ui.menu_item("定时暂停").icon(IconName::Timer);
                 if let Some((left, _)) = timer {
                     item = item.description(format_time(left));
@@ -327,6 +354,9 @@ impl Gui {
             });
         if let Some(panel) = chosen {
             self.open(panel);
+        }
+        if let (Some(track), Some(action)) = (track, action) {
+            self.cover_action(ui, &track, action);
         }
     }
 

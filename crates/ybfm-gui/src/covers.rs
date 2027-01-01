@@ -187,7 +187,7 @@ fn load(job: &Job) -> Option<Cover> {
     Some(cover)
 }
 
-fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
+pub fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
     let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(15)));
     let agent: ureq::Agent = config.build().into();
     agent

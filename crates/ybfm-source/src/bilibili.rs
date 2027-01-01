@@ -1,11 +1,22 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::Agent;
 use ybfm_core::{Source, Track};
 
-use crate::{Error, Stream};
+use crate::danmaku::{self, Comments, Rules};
+use crate::download::{self, Part, Progress};
+use crate::{Error, Stream, Video};
+
+/// 1080p 的编号，更高的是大会员专享。
+const MAX_QUALITY: u64 = 80;
+/// 最多取 20 小时的弹幕。
+const MAX_SEGMENTS: usize = 200;
+const WORKERS: usize = 6;
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.bilibili.com/";
@@ -71,11 +82,24 @@ impl Bilibili {
         Ok(device)
     }
 
+    fn cookie(&self) -> Result<String, Error> {
+        let device = self.device()?;
+        Ok(match &*lock(&self.login) {
+            Some(login) => format!("{device}; {login}"),
+            None => device,
+        })
+    }
+
+    fn bytes(&self, path: &str, query: &[(&str, &str)]) -> Result<Vec<u8>, Error> {
+        let request = self.agent.get(format!("{API}{path}"));
+        let request = request.header("Referer", REFERER);
+        let request = request.header("Cookie", self.cookie()?);
+        let response = request.query_pairs(query.iter().copied()).call();
+        (response.and_then(|mut r| r.body_mut().read_to_vec())).map_err(|e| bad(&e.to_string()))
+    }
+
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Error> {
-        let mut cookie = self.device()?;
-        if let Some(login) = &*lock(&self.login) {
-            cookie = format!("{cookie}; {login}");
-        }
+        let cookie = self.cookie()?;
         let (body, _) = self.fetch(&format!("{API}{path}"), query, &cookie)?;
         unwrap(body)
     }
@@ -162,27 +186,119 @@ impl Bilibili {
             .collect())
     }
 
-    pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+    /// 视频的资料，以及选中的那一集。
+    fn view(&self, track: &Track) -> Result<(Value, Value), Error> {
         let view = self.get("/web-interface/view", &[("bvid", &track.id)])?;
-        let pages = view["pages"].as_array().map_or(&[][..], Vec::as_slice);
         // 集数变少了就从第一集放
-        let page = pages.get(track.part as usize).unwrap_or(&view);
-        let cid = page["cid"]
-            .as_u64()
-            .ok_or_else(|| bad("该视频无法播放"))?
-            .to_string();
-        let play = self.get(
-            "/player/playurl",
-            &[("bvid", &track.id), ("cid", &cid), ("fnval", "4048")],
-        )?;
+        let pages = view["pages"].as_array();
+        let page = pages.and_then(|p| p.get(track.part as usize));
+        let page = page.unwrap_or(&view).clone();
+        Ok((view, page))
+    }
+
+    fn streams(&self, track: &Track, cid: u64) -> Result<Value, Error> {
+        let cid = cid.to_string();
+        let query = [
+            ("bvid", track.id.as_str()),
+            ("cid", &cid),
+            ("qn", "80"),
+            ("fnval", "4048"),
+        ];
+        self.get("/player/playurl", &query)
+    }
+
+    /// 最高 1080p，能到多少取决于账号。
+    pub fn video(&self, track: &Track) -> Result<Video, Error> {
+        let (view, page) = self.view(track)?;
+        let cid = page["cid"].as_u64().ok_or_else(|| bad("该视频无法播放"))?;
+        let play = self.streams(track, cid)?;
+        let (best, audio) = pick_video(&play["dash"])?;
+        let url = address(best).ok_or_else(|| bad("该视频没有可用的画面"))?;
+        let side = |name| best[name].as_u64().unwrap_or(0) as u32;
+        Ok(Video {
+            url,
+            audio: audio.and_then(address),
+            headers: headers(),
+            size: (side("width"), side("height")),
+            duration: page["duration"].as_f64().unwrap_or(0.0),
+            chat: view["aid"].as_u64().map(|aid| (cid, aid)),
+        })
+    }
+
+    pub fn download(
+        &self,
+        track: &Track,
+        path: &Path,
+        progress: Progress<'_>,
+    ) -> Result<(), Error> {
+        let (_, page) = self.view(track)?;
+        let cid = page["cid"].as_u64().ok_or_else(|| bad("该视频无法播放"))?;
+        let play = self.streams(track, cid)?;
+        let (video, audio) = pick_video(&play["dash"])?;
+        let parts: Vec<Part> = std::iter::once(video).chain(audio).map(part).collect();
+        download::merge(&parts, &headers(), path, progress)
+    }
+
+    /// 弹幕和账号的屏蔽规则。个别取不到时用已有的。
+    pub fn comments(&self, video: &Video) -> Comments {
+        let Some((cid, aid)) = video.chat else {
+            return Comments::default();
+        };
+        let cid = cid.to_string();
+        // 每段 6 分钟
+        let count = ((video.duration / 360.0).ceil() as usize).clamp(1, MAX_SEGMENTS);
+        let next = AtomicUsize::new(1);
+        let list = Mutex::new(Vec::new());
+        let rules = thread::scope(|scope| {
+            for _ in 0..count.min(WORKERS) {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index > count {
+                            return;
+                        }
+                        let index = index.to_string();
+                        let query = [("type", "1"), ("oid", &cid), ("segment_index", &index)];
+                        if let Ok(data) = self.bytes("/v2/dm/web/seg.so", &query) {
+                            lock(&list).extend(danmaku::parse_segment(&data));
+                        }
+                    }
+                });
+            }
+            self.rules(&cid, aid)
+        });
+        let mut list = list.into_inner().unwrap_or_else(|e| e.into_inner());
+        list.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Comments { list, rules }
+    }
+
+    fn rules(&self, cid: &str, aid: u64) -> Rules {
+        if lock(&self.login).is_none() {
+            return Rules::default();
+        }
+        let data = self.get("/dm/filter/user", &[]).unwrap_or_default();
+        let all = data["rule"].as_array().map_or(&[][..], Vec::as_slice);
+        let of = |kind: u64| {
+            (all.iter().filter(move |r| r["type"] == kind)).filter_map(|r| r["filter"].as_str())
+        };
+        let mut rules = Rules::new(of(0), of(1), of(2));
+        let query = [("type", "1"), ("oid", cid), ("pid", &aid.to_string())];
+        if let Ok(data) = self.bytes("/v2/dm/web/view", &query) {
+            danmaku::apply_settings(&data, &mut rules);
+        }
+        rules
+    }
+
+    pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+        let (view, page) = self.view(track)?;
+        let pages = view["pages"].as_array().map_or(&[][..], Vec::as_slice);
+        let cid = page["cid"].as_u64().ok_or_else(|| bad("该视频无法播放"))?;
+        let play = self.streams(track, cid)?;
         let (url, quality) =
             pick_audio(&play["dash"]).ok_or_else(|| bad("该视频没有可用的音频"))?;
         Ok(Stream {
             url,
-            headers: vec![
-                ("Referer".into(), REFERER.into()),
-                ("User-Agent".into(), UA.into()),
-            ],
+            headers: headers(),
             quality,
             description: view["desc"].as_str().unwrap_or_default().trim().to_owned(),
             parts: match pages {
@@ -193,6 +309,37 @@ impl Bilibili {
             },
         })
     }
+}
+
+fn headers() -> Vec<(String, String)> {
+    vec![
+        ("Referer".into(), REFERER.into()),
+        ("User-Agent".into(), UA.into()),
+    ]
+}
+
+/// 画面和声音。没有声音的视频也能看。
+fn pick_video(dash: &Value) -> Result<(&Value, Option<&Value>), Error> {
+    let best = (dash["video"].as_array().into_iter().flatten())
+        .filter(|v| v["id"].as_u64().is_some_and(|id| id <= MAX_QUALITY))
+        // 同样清晰时用 AVC，几乎都能硬件解码
+        .max_by_key(|v| (v["id"].as_u64(), v["codecid"] == 7))
+        .ok_or_else(|| bad("该视频没有可用的画面"))?;
+    let audio =
+        (dash["audio"].as_array().into_iter().flatten()).max_by_key(|a| a["bandwidth"].as_u64());
+    Ok((best, audio))
+}
+
+/// 主地址和备用地址。
+fn part(stream: &Value) -> Part {
+    let backup = stream["backupUrl"].as_array().into_iter().flatten();
+    let backup = backup.filter_map(|u| u.as_str().map(str::to_owned));
+    Part::new(address(stream).into_iter().chain(backup))
+}
+
+fn address(stream: &Value) -> Option<String> {
+    let url = stream["baseUrl"].as_str().or(stream["base_url"].as_str())?;
+    Some(url.to_owned())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -217,13 +364,7 @@ fn bad(message: &str) -> Error {
 
 /// 有无损就用无损，否则用码率最高的。
 fn pick_audio(dash: &Value) -> Option<(String, String)> {
-    let url = |a: &Value| {
-        a["baseUrl"]
-            .as_str()
-            .or(a["base_url"].as_str())
-            .map(str::to_owned)
-    };
-    if let Some(url) = url(&dash["flac"]["audio"]) {
+    if let Some(url) = address(&dash["flac"]["audio"]) {
         return Some((url, "FLAC".into()));
     }
     let best = dash["audio"]
@@ -231,7 +372,7 @@ fn pick_audio(dash: &Value) -> Option<(String, String)> {
         .iter()
         .max_by_key(|a| a["bandwidth"].as_u64())?;
     let kbps = best["bandwidth"].as_u64().unwrap_or(0) / 1000;
-    Some((url(best)?, format!("AAC {kbps} kbps")))
+    Some((address(best)?, format!("AAC {kbps} kbps")))
 }
 
 fn parse_track(item: &Value) -> Option<Track> {

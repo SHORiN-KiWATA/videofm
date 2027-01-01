@@ -1,11 +1,16 @@
 //! 音源：搜索视频，取得音频直链和简介。调用会阻塞，由上层放到后台线程。
 
 mod bilibili;
+mod danmaku;
+mod download;
 mod youtube;
 
 pub use bilibili::{Poll, Ticket};
+pub use danmaku::{Comment, Comments, Kind, Rules};
+pub use download::Progress;
 
 use std::fmt;
+use std::path::Path;
 
 use ybfm_core::{Source, Track};
 
@@ -20,6 +25,19 @@ pub struct Stream {
     pub description: String,
     /// 各集的标题，只有一集时为空。
     pub parts: Vec<String>,
+}
+
+/// 看视频需要的地址。
+#[derive(Debug, Clone, Default)]
+pub struct Video {
+    pub url: String,
+    /// 声音单独一份时才有。
+    pub audio: Option<String>,
+    pub headers: Vec<(String, String)>,
+    pub size: (u32, u32),
+    pub duration: f64,
+    /// 取弹幕用的 (cid, aid)，仅 Bilibili 有。
+    pub chat: Option<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +109,30 @@ impl Sources {
         match track.source {
             Source::Bilibili => self.bilibili.resolve(track),
             Source::Youtube => self.youtube.resolve(track),
+        }
+    }
+
+    pub fn video(&self, track: &Track) -> Result<Video, Error> {
+        match track.source {
+            Source::Bilibili => self.bilibili.video(track),
+            Source::Youtube => self.youtube.video(track),
+        }
+    }
+
+    pub fn comments(&self, video: &Video) -> Comments {
+        self.bilibili.comments(video)
+    }
+
+    /// 下载成 MP4，直到完成或取消才返回。
+    pub fn download(
+        &self,
+        track: &Track,
+        path: &Path,
+        progress: Progress<'_>,
+    ) -> Result<(), Error> {
+        match track.source {
+            Source::Bilibili => self.bilibili.download(track, path, progress),
+            Source::Youtube => self.youtube.download(track, path, progress),
         }
     }
 }

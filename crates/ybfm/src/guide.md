@@ -15,6 +15,8 @@ ybfm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随�
     ybfm seek 90          跳到第 90 秒，也可以写 1:30、+15、-15
     ybfm timer 30         30 分钟后暂停，0 为取消
     ybfm info             当前视频的音质、链接和简介
+    ybfm video            用 mpv 看当前视频，Bilibili 有弹幕；看时暂停音频，关闭窗口或 video close 后接着听
+    ybfm download         下载当前视频（MP4，最高 1080p）到下载目录，也可以写保存路径
     ybfm dislike          不感兴趣：换下一首，以后搜到也不再播放
     ybfm played           播放历史，最近的在最前；played play 3 播放第 3 首，played clear 清空
     ybfm history          查看搜索过的关键词，history clear 清空
@@ -41,6 +43,8 @@ ybfm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随�
     ybfm set favs sequential       收藏播放：loop 循环，sequential 顺序
     ybfm set results off           界面搜索时显示结果：on 显示，off 直接随机播放
     ybfm set music off             Bilibili 搜索范围：on 仅音乐分区（默认），off 全站。找小说、解说等内容前先关掉
+    ybfm set watch off             看视频功能：on 或 off
+    ybfm set danmaku off           看视频时的弹幕：on 或 off
 
 ## 登录
 
@@ -56,4 +60,4 @@ ybfm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随�
 - 任何命令加 `--json` 输出 JSON，适合程序读取；时间单位是秒。
 - 退出码：0 成功，1 执行失败（原因在标准错误），2 命令有误。
 - 关键词以 `-` 开头时写在 `--` 后面：`ybfm fm -- -关键词`。
-- 听 YouTube 需要安装 yt-dlp。
+- 听 YouTube 需要安装 yt-dlp；看视频需要 mpv；下载视频需要 ffmpeg。

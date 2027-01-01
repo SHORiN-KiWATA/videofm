@@ -1,16 +1,18 @@
 //! 用假的音源和真实的播放器测试引擎，声音输出到空设备。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ybfm_core::protocol::{LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId};
+use ybfm_core::protocol::{
+    DownloadState, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId, Video,
+};
 use ybfm_core::{EndBehavior, FavMode, Source, Track};
 use ybfm_daemon::{Backend, Engine, Handle, Store};
 use ybfm_player::Output;
-use ybfm_source::{Error, Poll, Stream, Ticket};
+use ybfm_source::{Comments, Error, Poll, Progress, Stream, Ticket, Video as Movie};
 
 /// 关键词就是剧本：`短` 每首半秒，`坏` 全部放不了，`空` 搜不到，`断网` 搜索出错。
 #[derive(Default)]
@@ -18,6 +20,7 @@ struct Fake {
     searches: AtomicU32,
     music: AtomicBool,
     polls: AtomicU32,
+    comments: AtomicU32,
     login: Mutex<Option<String>>,
     browser: Mutex<Option<String>>,
 }
@@ -79,6 +82,43 @@ impl Backend for Fake {
 
     fn browser_logged_in(&self, browser: &str) -> Result<bool, Error> {
         Ok(browser == "Firefox")
+    }
+
+    fn video(&self, track: &Track) -> Result<Movie, Error> {
+        if track.title.contains('盲') {
+            return Err(Error("没有画面".into()));
+        }
+        let name = match track.title.contains('短') {
+            true => "short",
+            false => "long",
+        };
+        Ok(Movie {
+            url: format!(
+                "{}/../ybfm-player/tests/media/{name}.m4a",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            chat: Some((1, 1)),
+            ..Movie::default()
+        })
+    }
+
+    fn comments(&self, _: &Movie) -> Comments {
+        self.comments.fetch_add(1, Ordering::Relaxed);
+        Comments::default()
+    }
+
+    fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error> {
+        if track.title.contains('坏') {
+            return Err(Error("下载失败".into()));
+        }
+        let steps = if track.title.contains('长') { 1000 } else { 5 };
+        for i in 0..steps {
+            if !progress(i as f32 / steps as f32) {
+                return Err(Error("已取消".into()));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(path, "视频").map_err(|e| Error(e.to_string()))
     }
 
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
@@ -647,4 +687,109 @@ fn can_search_outside_the_music_section() {
     rig.ask(Request::SetSettings { settings });
     results(&rig, "长");
     assert!(!rig.backend.music.load(Ordering::Relaxed));
+}
+
+fn watch(rig: &Rig) -> Status {
+    rig.ask(Request::OpenVideo {
+        display: Vec::new(),
+    })
+}
+
+#[test]
+fn watching_hands_over_and_back() {
+    let rig = Rig::new("video");
+    if !rig.ask(Request::Status).has_mpv {
+        return;
+    }
+    rig.fm("长");
+    let track = rig.playing();
+    rig.ask(Request::Seek { seconds: 20.0 });
+    let status = watch(&rig);
+    assert_eq!(status.playback, Playback::Paused, "看的时候不出两份声音");
+    assert_eq!(status.video, Some(Video::Opening));
+    let status = rig.until("出画面", |s| s.video == Some(Video::Playing));
+    assert!(
+        (19.9..23.0).contains(&status.position),
+        "{}",
+        status.position
+    );
+    rig.until("位置前进", |s| s.position > 20.5);
+    assert_eq!(rig.backend.comments.load(Ordering::Relaxed), 1);
+    rig.ask(Request::Seek { seconds: 40.0 });
+    rig.until("跳转", |s| (40.0..43.0).contains(&s.position));
+    let status = rig.ask(Request::CloseVideo);
+    assert_eq!((status.playback, status.video), (Playback::Playing, None));
+    assert!(
+        (40.0..44.0).contains(&status.position),
+        "{}",
+        status.position
+    );
+    assert!(status.track.unwrap().same(&track));
+    // 换歌时关掉视频
+    watch(&rig);
+    assert_eq!(rig.ask(Request::Next).video, None);
+    rig.playing();
+}
+
+#[test]
+fn watching_to_the_end_goes_on() {
+    let rig = Rig::new("video-end");
+    if !rig.ask(Request::Status).has_mpv {
+        return;
+    }
+    rig.fm("短");
+    let first = rig.playing();
+    watch(&rig);
+    rig.until("放完接着听下一首", |s| {
+        s.video.is_none() && !s.track.as_ref().unwrap().same(&first)
+    });
+
+    rig.fm("长盲");
+    rig.playing();
+    watch(&rig);
+    let status = rig.until("放不了就接着听", |s| s.video.is_none());
+    assert_eq!(status.error.as_deref(), Some("没有画面"));
+    assert_eq!(status.playback, Playback::Playing);
+
+    let mut settings = status.settings;
+    settings.watch = false;
+    rig.ask(Request::SetSettings { settings });
+    let open = Request::OpenVideo {
+        display: Vec::new(),
+    };
+    assert!(matches!(rig.handle.request(open), Response::Error(_)));
+}
+
+#[test]
+fn downloads() {
+    let mut rig = Rig::new("download");
+    let get = |rig: &Rig, query: &str, name: &str| {
+        let track = results(rig, query).remove(0);
+        let path = rig.dir.join("新目录").join(name);
+        let request = Request::Download {
+            track: track.clone(),
+            path: path.clone(),
+        };
+        (rig.ask(request.clone()), request, track, path)
+    };
+    let (status, _, track, path) = get(&rig, "短", "a.mp4");
+    assert!(status.downloading(&track).is_some());
+    rig.until("完成", |s| s.downloads[0].state == DownloadState::Done);
+    assert!(path.exists());
+
+    get(&rig, "坏", "b.mp4");
+    rig.until("失败", |s| {
+        s.downloads[1].state == DownloadState::Failed("下载失败".into())
+    });
+
+    let (_, again, track, _) = get(&rig, "长", "c.mp4");
+    assert!(matches!(rig.handle.request(again), Response::Error(_)));
+    rig.ask(Request::CancelDownload { track });
+    rig.until("取消后不留记录", |s| s.downloads.len() == 2);
+
+    let (_, _, _, path) = get(&rig, "长", "d.mp4");
+    let begin = Instant::now();
+    rig.close();
+    assert!(begin.elapsed() < Duration::from_secs(1));
+    assert!(!path.exists());
 }

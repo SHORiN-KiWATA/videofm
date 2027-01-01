@@ -1,5 +1,6 @@
 //! 各层共用的数据模型，不含任何平台或网络代码。
 
+pub mod files;
 pub mod protocol;
 
 use serde::{Deserialize, Serialize};
@@ -93,6 +94,11 @@ pub struct Settings {
     pub show_results: bool,
     /// 只搜 Bilibili 的音乐分区。YouTube 没有对应的分区。
     pub music_only: bool,
+    /// 可以用 mpv 看视频。
+    pub watch: bool,
+    /// 保存视频和封面时直接存到下载目录。
+    pub save_directly: bool,
+    pub danmaku: Danmaku,
     pub volume: u8,
     pub muted: bool,
 }
@@ -110,8 +116,52 @@ impl Default for Settings {
             show_cover: true,
             show_results: true,
             music_only: true,
+            watch: true,
+            save_directly: false,
+            danmaku: Danmaku::default(),
             volume: 75,
             muted: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+/// 看视频时怎样显示弹幕。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Danmaku {
+    pub on: bool,
+    /// 不透明度，10 到 100。
+    pub opacity: u8,
+    /// 占画面上方的百分之几：25、50、75 或 100。
+    pub area: u8,
+    pub speed: Level,
+    pub size: Level,
+    pub hide_top: bool,
+    pub hide_bottom: bool,
+    /// 沿用网页上的屏蔽规则。
+    pub site_rules: bool,
+}
+
+impl Default for Danmaku {
+    fn default() -> Self {
+        Self {
+            on: true,
+            opacity: 60,
+            area: 25,
+            speed: Level::Normal,
+            size: Level::Normal,
+            hide_top: true,
+            hide_bottom: true,
+            site_rules: true,
         }
     }
 }

@@ -1,6 +1,8 @@
 //! 前端与后台之间的协议：每行一个 JSON。一条请求对应一条回复；
 //! 发出 `Watch` 之后，这条连接改为持续收到 [`Push`]。
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{Favorite, Settings, Source, Track};
@@ -86,6 +88,21 @@ pub enum Request {
     Describe {
         track: Track,
     },
+    /// 用 mpv 看当前视频，从听到的位置接着放。
+    OpenVideo {
+        /// 窗口显示在哪里，见 [`display`]。
+        display: Vec<(String, String)>,
+    },
+    /// 关闭视频，接着听。
+    CloseVideo,
+    /// 下载视频，`path` 是保存的完整路径。
+    Download {
+        track: Track,
+        path: PathBuf,
+    },
+    CancelDownload {
+        track: Track,
+    },
     Shutdown,
 }
 
@@ -159,6 +176,38 @@ pub struct Part {
     pub title: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Video {
+    Opening,
+    Playing,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Download {
+    pub track: TrackId,
+    pub part: u32,
+    pub path: PathBuf,
+    pub state: DownloadState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadState {
+    /// 进度，0 到 1。
+    Running(f32),
+    Done,
+    Failed(String),
+}
+
+/// 当前程序所在的桌面。后台可能是从别处启动的，不知道窗口该开在哪里。
+pub fn display() -> Vec<(String, String)> {
+    ["WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY"]
+        .into_iter()
+        .filter_map(|name| Some((name.to_owned(), std::env::var(name).ok()?)))
+        .collect()
+}
+
 /// 已登录的账号。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
@@ -211,6 +260,15 @@ pub struct Status {
     /// `played` 里标记为不感兴趣的。
     #[serde(default)]
     pub disliked: Vec<TrackId>,
+    /// 正在看视频。
+    #[serde(default)]
+    pub video: Option<Video>,
+    /// 装了 mpv，可以看视频。
+    #[serde(default)]
+    pub has_mpv: bool,
+    /// 正在下载的和最近下载完的。
+    #[serde(default)]
+    pub downloads: Vec<Download>,
     #[serde(default)]
     pub accounts: Vec<Account>,
     /// 本机能用来登录 YouTube 的浏览器。
@@ -226,6 +284,21 @@ pub struct Status {
 }
 
 impl Status {
+    pub fn can_watch(&self) -> bool {
+        self.has_mpv && self.settings.watch
+    }
+
+    /// 这一集的下载进度，没有在下载时为 `None`。
+    pub fn downloading(&self, track: &Track) -> Option<f32> {
+        let mut list = self.downloads.iter();
+        list.find_map(|d| match d.state {
+            DownloadState::Running(done) if d.track == track.into() && d.part == track.part => {
+                Some(done)
+            }
+            _ => None,
+        })
+    }
+
     pub fn account(&self, source: Source) -> Option<&str> {
         let account = self.accounts.iter().find(|a| a.source == source)?;
         Some(&account.name)

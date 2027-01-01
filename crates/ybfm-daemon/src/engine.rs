@@ -1,19 +1,21 @@
 //! 播放引擎。全部状态归一个线程所有，网络请求在别的线程做完再送回来。
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::video::{Job, Watching};
 use ybfm_core::protocol::{
-    Account, Details, Login, LoginPhase, Mode, Part, Playback, Push, Request, Response, Status,
-    TrackId,
+    self, Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Part, Playback, Push,
+    Request, Response, Status, TrackId,
 };
 use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
 use ybfm_player::{Entry, Event, Output, Player};
-use ybfm_source::{Error, MAX_PAGE, Poll, Sources, Stream, Ticket};
+use ybfm_source::{Comments, Error, MAX_PAGE, Poll, Progress, Sources, Stream, Ticket, Video};
 
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
@@ -26,6 +28,8 @@ const TICK: Duration = Duration::from_secs(1);
 const STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// 连续这么多首放不出来就停下。搜索结果里常有已失效的视频，少了会误停。
 const MAX_FAILURES: u32 = 6;
+/// 下载记录最多留这么多条。
+const MAX_DOWNLOADS: usize = 20;
 const MAX_HISTORY: usize = 50;
 const MAX_TIMER: u32 = 360;
 const MAX_SEARCHES: usize = 10;
@@ -50,6 +54,9 @@ pub trait Backend: Send + Sync + 'static {
     fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error>;
     fn account(&self, cookie: &str) -> Result<Option<String>, Error>;
     fn set_browser(&self, browser: Option<String>);
+    fn video(&self, track: &Track) -> Result<Video, Error>;
+    fn comments(&self, video: &Video) -> Comments;
+    fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error>;
     fn browsers(&self) -> Vec<String>;
     fn browser_logged_in(&self, browser: &str) -> Result<bool, Error>;
 }
@@ -82,6 +89,15 @@ impl Backend for Sources {
     fn set_browser(&self, browser: Option<String>) {
         Sources::set_browser(self, browser);
     }
+    fn video(&self, track: &Track) -> Result<Video, Error> {
+        Sources::video(self, track)
+    }
+    fn comments(&self, video: &Video) -> Comments {
+        Sources::comments(self, video)
+    }
+    fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error> {
+        Sources::download(self, track, path, progress)
+    }
     fn browsers(&self) -> Vec<String> {
         Sources::browsers(self)
     }
@@ -109,6 +125,11 @@ enum Message {
     /// 启动时核对登录是否还有效。
     Checked(Result<Option<String>, Error>),
     BrowserChecked(String, Result<bool, Error>),
+    /// 以下各条都带着编号，过时的不理会。
+    Video(u64, Result<Video, Error>),
+    Comments(u64, Comments),
+    Window(u64, ybfm_video::Event),
+    Download(u64, DownloadState),
 }
 
 /// 引擎的入口，可以随意复制给各个连接。
@@ -166,6 +187,14 @@ pub struct Engine {
     /// 用哪个浏览器里的 YouTube 登录。
     browser: Option<String>,
     login: Option<(Login, Attempt)>,
+
+    video: Option<Watching>,
+    has_mpv: bool,
+    /// 不打开真的窗口，供测试使用。
+    hidden: bool,
+    downloads: Vec<Job>,
+    /// 看视频和下载共用的编号。
+    serial: u64,
 
     player: Player,
     entry: Option<Entry>,
@@ -239,6 +268,7 @@ impl Engine {
                 let _ = outbox.send(Message::BrowserChecked(browser, result));
             });
         }
+        let hidden = matches!(output, Output::Null);
         let (player, events) = Player::new(output);
         player.set_volume(settings.volume);
         player.set_mute(settings.muted);
@@ -265,6 +295,11 @@ impl Engine {
             account,
             browser,
             login: None,
+            video: None,
+            has_mpv: ybfm_video::available(),
+            hidden,
+            downloads: Vec::new(),
+            serial: 0,
             player,
             entry: None,
             spectrum_on: false,
@@ -315,6 +350,8 @@ impl Engine {
             match message {
                 Ok(Message::Request(Request::Shutdown, reply)) => {
                     self.player.stop();
+                    self.video = None;
+                    self.stop_downloads();
                     let _ = reply.send(Response::Ok(Box::new(self.status())));
                     return;
                 }
@@ -342,7 +379,8 @@ impl Engine {
         if self.spectrum_on {
             return Some(FRAME);
         }
-        let active = self.playback == Playback::Playing || self.timer.is_some();
+        let active =
+            self.playback == Playback::Playing || self.timer.is_some() || self.video.is_some();
         if active && !self.watchers.is_empty() {
             return Some(TICK);
         }
@@ -370,6 +408,7 @@ impl Engine {
                 let _ = reply.send(response);
             }
             Message::Watch { spectrum, sender } => {
+                self.has_mpv = ybfm_video::available();
                 self.watchers.push(Watcher { spectrum, sender });
                 self.dirty = true;
             }
@@ -393,6 +432,20 @@ impl Engine {
                 self.dirty = true;
             }
             Message::BrowserChecked(..) => {}
+            Message::Video(serial, result) if self.is_watching(serial) => {
+                self.video_ready(serial, result);
+            }
+            Message::Comments(serial, comments) if self.is_watching(serial) => {
+                if let Some(video) = &mut self.video {
+                    video.add_comments(comments);
+                    video.show_comments(&self.settings.danmaku);
+                }
+            }
+            Message::Window(serial, event) if self.is_watching(serial) => {
+                self.window_event(event);
+            }
+            Message::Video(..) | Message::Comments(..) | Message::Window(..) => {}
+            Message::Download(serial, state) => self.download_state(serial, state),
         }
     }
 
@@ -433,6 +486,19 @@ impl Engine {
                     Source::Bilibili => self.set_account(None)?,
                     Source::Youtube => self.set_browser(None)?,
                 }
+            }
+            Request::OpenVideo { display } => self.open_video(display)?,
+            Request::CloseVideo => {
+                if self.video.is_some() {
+                    self.resume()?;
+                }
+            }
+            Request::Download { track, path } => self.start_download(track, path)?,
+            Request::CancelDownload { track } => {
+                let id = episode(&track);
+                let jobs = self.downloads.iter();
+                jobs.filter(|j| (&j.info.track, j.info.part) == (&id.0, id.1))
+                    .for_each(Job::cancel);
             }
             Request::ToggleFavorite => self.toggle_favorite()?,
             Request::RemoveFavorites { tracks } => {
@@ -878,6 +944,11 @@ impl Engine {
                 .track
                 .as_ref()
                 .is_some_and(|t| episode(t) == episode(&track));
+        if let (Ok(stream), Some(current)) = (&result, &self.track)
+            && episode(current) == episode(&track)
+        {
+            self.parts.clone_from(&stream.parts);
+        }
         match result {
             Ok(stream) => {
                 self.streams.retain(|_, r| r.at.elapsed() < STREAM_LIFETIME);
@@ -920,6 +991,11 @@ impl Engine {
                 self.advance(true);
             }
             Event::Failed(entry, reason) if self.entry == Some(entry) => {
+                if self.video.is_some() {
+                    // 暂停太久断开了，关掉视频后会重新加载
+                    self.entry = None;
+                    return;
+                }
                 self.position = self.player.position();
                 self.entry = None;
                 // 刚重新取过又失败，就不再试了
@@ -968,6 +1044,7 @@ impl Engine {
 
     /// 让播放器静下来，不改变当前歌曲。
     fn halt(&mut self) {
+        self.video = None;
         if self.entry.take().is_some() {
             self.player.stop();
         }
@@ -975,13 +1052,19 @@ impl Engine {
 
     /// 现在放到第几秒。
     fn now(&mut self) -> f64 {
-        if self.playback == Playback::Playing && self.entry.is_some() {
+        if let Some(video) = &self.video {
+            self.position = video.position();
+        } else if self.playback == Playback::Playing && self.entry.is_some() {
             self.position = self.player.position();
         }
         self.position
     }
 
     fn pause(&mut self) {
+        if let Some(video) = &self.video {
+            video.pause();
+            return;
+        }
         match self.playback {
             Playback::Playing => {
                 self.now();
@@ -997,7 +1080,11 @@ impl Engine {
         }
     }
 
+    /// 正在看视频时关掉它，从看到的地方接着听。
     fn resume(&mut self) -> Result<(), String> {
+        if let Some(video) = self.video.take() {
+            self.seek(video.position())?;
+        }
         if matches!(self.playback, Playback::Playing | Playback::Loading) {
             return Ok(());
         }
@@ -1027,7 +1114,9 @@ impl Engine {
             return Err("播放位置无效".into());
         }
         let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
-        if self.entry.is_some() && self.playback != Playback::Loading {
+        if let Some(video) = &mut self.video {
+            video.seek(seconds);
+        } else if self.entry.is_some() && self.playback != Playback::Loading {
             self.player.seek(seconds);
         } else {
             self.resume_at = seconds;
@@ -1212,6 +1301,176 @@ impl Engine {
         self.dirty = true;
     }
 
+    // ---- 看视频和下载 ----
+
+    fn is_watching(&self, serial: u64) -> bool {
+        self.video.as_ref().is_some_and(|v| v.serial == serial)
+    }
+
+    fn open_video(&mut self, display: Vec<(String, String)>) -> Result<(), String> {
+        if !self.settings.watch {
+            return Err("视频观看功能已在设置中关闭".into());
+        }
+        self.has_mpv = ybfm_video::available();
+        if !self.has_mpv {
+            return Err("看视频需要先安装 mpv".into());
+        }
+        if self.video.is_some() {
+            return Ok(());
+        }
+        let track = self.track.clone().ok_or("当前没有播放内容")?;
+        let start = match self.playback {
+            Playback::Playing => self.now(),
+            _ if self.entry.is_some() => self.position,
+            _ => self.resume_at,
+        };
+        self.pause();
+        self.playback = Playback::Paused;
+        self.error = None;
+        self.serial += 1;
+        let serial = self.serial;
+        self.video = Some(Watching::new(serial, start, display));
+        let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
+        thread::spawn(move || {
+            let result = backend.video(&track);
+            let video = result.as_ref().ok().cloned();
+            if outbox.send(Message::Video(serial, result)).is_err() {
+                return;
+            }
+            // 弹幕晚一点到没关系，不耽误出画面
+            if let Some(video) = video.filter(|v| v.chat.is_some()) {
+                let _ = outbox.send(Message::Comments(serial, backend.comments(&video)));
+            }
+        });
+        Ok(())
+    }
+
+    fn video_ready(&mut self, serial: u64, result: Result<Video, Error>) {
+        let (Some(track), Some(watching)) = (&self.track, &mut self.video) else {
+            return;
+        };
+        let video = match result {
+            Ok(video) => video,
+            Err(e) => return self.video_failed(e.0),
+        };
+        if video.duration > 0.0 {
+            self.duration = video.duration;
+        }
+        let part = self.parts.get(track.part as usize);
+        let title = match part {
+            Some(part) => format!("{} P{} {part}", track.title, track.part + 1),
+            None => track.title.clone(),
+        };
+        let sound = (self.settings.volume, self.settings.muted);
+        let outbox = self.outbox.clone();
+        let opened = watching.open(&video, &title, sound, self.hidden, move |event| {
+            let _ = outbox.send(Message::Window(serial, event));
+        });
+        if let Err(e) = opened {
+            self.video_failed(format!("无法打开 mpv：{e}"));
+        }
+        self.dirty = true;
+    }
+
+    fn window_event(&mut self, event: ybfm_video::Event) {
+        use ybfm_video::Event;
+        self.dirty = true;
+        match event {
+            Event::Started => {
+                if let Some(video) = &mut self.video {
+                    video.state = protocol::Video::Playing;
+                    video.show_comments(&self.settings.danmaku);
+                }
+                self.failures = 0;
+                self.note_played();
+            }
+            Event::Closed { ended: true } => {
+                self.video = None;
+                self.advance(true);
+            }
+            Event::Closed { ended: false } => {
+                if let Err(e) = self.resume() {
+                    self.error = Some(e);
+                }
+            }
+            Event::Failed(reason) => self.video_failed(reason),
+        }
+    }
+
+    /// 视频放不了就接着听。
+    fn video_failed(&mut self, reason: String) {
+        let _ = self.resume();
+        self.error = Some(reason);
+        self.dirty = true;
+    }
+
+    fn start_download(&mut self, track: Track, path: PathBuf) -> Result<(), String> {
+        let folder = path.parent().filter(|_| path.is_absolute());
+        let folder = folder.ok_or("保存位置应为完整路径")?;
+        let id = episode(&track);
+        let mut running = self.downloads.iter().filter(|j| j.running());
+        if running.any(|j| j.info.path == path || (&j.info.track, j.info.part) == (&id.0, id.1)) {
+            return Err("该视频正在下载".into());
+        }
+        std::fs::create_dir_all(folder).map_err(|e| format!("无法创建目录：{e}"))?;
+        while self.downloads.len() >= MAX_DOWNLOADS
+            && let Some(old) = self.downloads.iter().position(|j| !j.running())
+        {
+            self.downloads.remove(old);
+        }
+        self.serial += 1;
+        let serial = self.serial;
+        let info = Download {
+            track: id.0,
+            part: id.1,
+            path: path.clone(),
+            state: DownloadState::Running(0.0),
+        };
+        let (job, control) = Job::new(info, serial);
+        self.downloads.push(job);
+        let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
+        thread::spawn(move || {
+            let progress = |done: f32| {
+                if control.advanced(done) {
+                    let state = DownloadState::Running(done);
+                    let _ = outbox.send(Message::Download(serial, state));
+                }
+                !control.cancelled()
+            };
+            let state = match backend.download(&track, &path, &progress) {
+                Ok(()) => DownloadState::Done,
+                Err(e) => DownloadState::Failed(e.0),
+            };
+            let _ = outbox.send(Message::Download(serial, state));
+        });
+        Ok(())
+    }
+
+    fn download_state(&mut self, serial: u64, state: DownloadState) {
+        let Some(at) = self.downloads.iter().position(|j| j.serial == serial) else {
+            return;
+        };
+        self.downloads[at].info.state = state;
+        if !self.downloads[at].running() && self.downloads[at].cancelled() {
+            self.downloads.remove(at);
+        }
+        self.dirty = true;
+    }
+
+    /// 退出前停掉下载，删掉没下载完的文件。
+    fn stop_downloads(&mut self) {
+        self.downloads.iter().for_each(Job::cancel);
+        let end = Instant::now() + Duration::from_secs(2);
+        while self.downloads.iter().any(Job::running) {
+            let left = end.saturating_duration_since(Instant::now());
+            match self.inbox.recv_timeout(left) {
+                Ok(Message::Download(serial, state)) => self.download_state(serial, state),
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    }
+
     // ---- 收藏和设置 ----
 
     fn toggle_favorite(&mut self) -> Result<(), String> {
@@ -1287,7 +1546,11 @@ impl Engine {
         self.store
             .save_settings(&settings)
             .map_err(|e| format!("设置保存失败：{e}"))?;
+        let danmaku = self.settings.danmaku != settings.danmaku;
         self.settings = settings;
+        if danmaku && let Some(video) = &mut self.video {
+            video.show_comments(&self.settings.danmaku);
+        }
         let sources = self.enabled_sources();
         self.pool.retain(|t| sources.contains(&t.source));
         self.upcoming = self.upcoming.take().filter(|t| sources.contains(&t.source));
@@ -1343,6 +1606,9 @@ impl Engine {
                     })
                     .collect()
             },
+            video: self.video.as_ref().map(|v| v.state),
+            has_mpv: self.has_mpv,
+            downloads: self.downloads.iter().map(|j| j.info.clone()).collect(),
             browsers: self.backend.browsers(),
             login: self.login.as_ref().map(|(login, _)| login.clone()),
             settings: self.settings.clone(),

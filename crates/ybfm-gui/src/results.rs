@@ -10,6 +10,7 @@ use crate::covers::Size;
 use crate::draw::Glyph;
 use crate::look::WHITE;
 use crate::panels::segments;
+use crate::save::CoverAction;
 use crate::{Gui, IconButton, activated};
 
 const COVER: (f32, f32) = (96.0, 54.0);
@@ -38,6 +39,11 @@ pub struct Found {
 }
 
 impl Found {
+    /// 结果是不是用这些词搜的。
+    pub fn is_for(&self, query: &str) -> bool {
+        !self.query.is_empty() && self.query == query.trim()
+    }
+
     pub fn is_open(&self) -> bool {
         !self.query.is_empty()
     }
@@ -176,8 +182,11 @@ impl Gui {
             let rows = rows.row_key(|i| (serial, TrackId::from(&tracks[i])));
             rows.show(|ui, i| {
                 last = last.max(i);
-                if self.result_row(ui, &tracks[i]) {
-                    play = Some(i);
+                match self.result_row(ui, &tracks[i]) {
+                    Some(CoverAction::Play) => play = Some((i, false)),
+                    Some(CoverAction::Watch) => play = Some((i, true)),
+                    Some(action) => self.cover_action(ui, &tracks[i], action),
+                    None => {}
                 }
             });
             // 后面几页没取到，不影响已有的
@@ -192,12 +201,15 @@ impl Gui {
             }
         });
         let count = tracks.len();
-        if let Some(index) = play {
+        if let Some((index, watch)) = play {
             self.send(Request::PlayResults {
                 query: self.found.query.clone(),
                 tracks: tracks.clone(),
                 index,
             });
+            if watch {
+                self.watch();
+            }
         }
         self.found.lists.entry(source).or_default().tracks = tracks;
         if last + AHEAD >= count && error.is_none() {
@@ -208,8 +220,8 @@ impl Gui {
         }
     }
 
-    /// 返回是否点了播放。
-    fn result_row(&mut self, ui: &mut Ui<'_>, track: &Track) -> bool {
+    fn result_row(&mut self, ui: &mut Ui<'_>, track: &Track) -> Option<CoverAction> {
+        let mut action = None;
         let look = self.look;
         let id = TrackId::from(track);
         let current = self.status().track.as_ref().is_some_and(|t| t.same(track));
@@ -241,6 +253,9 @@ impl Gui {
                     let time = ui.text(format_time(track.duration)).text_size(10);
                     time.line_height(15).text_color(WHITE);
                 });
+                ui.row().absolute().inset(0).children(|ui| {
+                    action = self.cover_button(ui, track, COVER, 30.0);
+                });
             });
             ui.column().w_fill().gap(2).children(|ui| {
                 let title = ui.text(&track.title).text_size(13).line_height(18);
@@ -264,6 +279,6 @@ impl Gui {
         if row.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        row.clicked()
+        action.or_else(|| row.clicked().then_some(CoverAction::Play))
     }
 }

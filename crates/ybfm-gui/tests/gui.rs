@@ -10,7 +10,8 @@ use std::{env, fs, io, process, thread};
 use cpui::Key;
 use cpui_test::{Harness, Role, Setup};
 use ybfm_core::protocol::{
-    Account, Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status,
+    Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Playback, Push, Request,
+    Response, Status, Video,
 };
 use ybfm_core::{Appearance, Favorite, Settings, Source, Track};
 use ybfm_gui::{Gui, HEIGHT, WIDTH};
@@ -85,6 +86,9 @@ fn status() -> Status {
         },
         track: Some(favorites[0].track.clone()),
         part: None,
+        video: None,
+        has_mpv: true,
+        downloads: Vec::new(),
         position: 54.0,
         duration: 245.0,
         favorite: true,
@@ -501,7 +505,7 @@ fn settings() {
     t.ui.click(Role::Switch, "Bilibili");
     t.run(300);
     assert_eq!(t.requests().len(), 0, "不能关掉最后一个音源");
-    t.ui.scroll_at((200.0, 300.0), 0.0, 200.0);
+    t.ui.scroll_at((200.0, 300.0), 0.0, 2000.0);
     t.run(200);
     t.ui.click(Role::RadioButton, "浅色");
     t.run(300);
@@ -665,4 +669,110 @@ fn follows_gtk_colors() {
     t.run(900);
     assert_ne!(corner(&t), before);
     t.shot("gtk-purple");
+}
+
+#[test]
+fn watching_and_saving() {
+    let mut direct = status();
+    direct.settings.save_directly = true;
+    let mut t = Test::new("watch", direct);
+    let song = "红莲华 (THE FIRST TAKE)";
+    t.ui.hover(Role::Button, &format!("看视频 {song}"));
+    t.run(300);
+    t.shot("cover-hover");
+    t.click(&format!("看视频 {song}"));
+    t.sent(&["open_video"]);
+    t.fake.lock().unwrap().status.video = Some(Video::Playing);
+    t.run(300);
+    t.ui.move_to((200.0, 500.0));
+    t.run(300);
+    t.shot("watching");
+    t.click(&format!("关闭视频，继续听 {song}"));
+    t.sent(&["close_video"]);
+    t.fake.lock().unwrap().status.video = None;
+    t.run(300);
+
+    t.ui.secondary_click(Role::Button, &format!("看视频 {song}"));
+    t.run(300);
+    t.shot("cover-menu");
+    t.ui.click(Role::MenuItem, "下载视频");
+    t.run(300);
+    t.sent(&["download", "b2", ".mp4"]);
+    let download = |state| Download {
+        track: (&track(Source::Bilibili, "b2", "", "", 1)).into(),
+        part: 0,
+        path: "/tmp/下载/a.mp4".into(),
+        state,
+    };
+    t.fake.lock().unwrap().status.downloads = vec![download(DownloadState::Running(0.42))];
+    t.run(300);
+    t.click("更多");
+    t.shot("more-menu");
+    t.ui.click(Role::MenuItem, "取消下载");
+    t.run(300);
+    t.sent(&["cancel_download"]);
+    t.fake.lock().unwrap().status.downloads = vec![download(DownloadState::Done)];
+    t.run(300);
+    t.shot("downloaded");
+
+    // 没有 mpv，或者关掉之后，只剩保存的两项
+    t.fake.lock().unwrap().status.has_mpv = false;
+    t.run(300);
+    assert!(t.ui.find(Role::Button, &format!("看视频 {song}")).is_none());
+    t.click("更多");
+    assert!(t.ui.find(Role::MenuItem, "看视频").is_none());
+    assert!(t.ui.find(Role::MenuItem, "保存封面").is_some());
+}
+
+#[test]
+fn watching_from_lists() {
+    let mut t = Test::new("watch-list", status());
+    t.click("播放历史");
+    t.click("看视频 Lemon");
+    let sent = t.requests();
+    assert!(
+        sent[0].contains("play_history") && sent[1].contains("open_video"),
+        "{sent:?}"
+    );
+    t.click("搜索");
+    t.ui.type_text("影之刃零");
+    t.ui.key(Key::Enter);
+    t.run(400);
+    t.ui.hover(Role::Button, "看视频 影之刃零 1-1");
+    t.run(200);
+    t.shot("results-watch");
+    t.click("看视频 影之刃零 1-1");
+    let sent = t.requests();
+    assert!(
+        sent[0].contains("play_results") && sent[1].contains("open_video"),
+        "{sent:?}"
+    );
+    // 改关键词但还没回车时，不显示上次的结果
+    t.click("搜索");
+    assert!(t.has("影之刃零 1-1"));
+    t.ui.type_text("x");
+    t.run(300);
+    assert!(!t.has("影之刃零 1-1") && t.has("搜索历史"));
+}
+
+#[test]
+fn danmaku_settings() {
+    let mut t = Test::new("danmaku", status());
+    open_menu(&mut t, "设置");
+    t.ui.scroll_at((200.0, 300.0), 0.0, 420.0);
+    t.run(300);
+    t.shot("danmaku");
+    t.ui.click(Role::RadioButton, "50%");
+    t.run(300);
+    t.sent(&["\"area\":50", "\"opacity\":60"]);
+    t.ui.click(Role::RadioButton, "快");
+    t.run(300);
+    t.sent(&["\"speed\":\"high\""]);
+    t.ui.click(Role::Switch, "屏蔽顶部弹幕");
+    t.run(300);
+    t.sent(&["\"hide_top\":false"]);
+    t.ui.click(Role::Switch, "视频观看功能");
+    t.run(300);
+    t.sent(&["\"watch\":false"]);
+    assert!(t.ui.find(Role::Switch, "显示弹幕").is_none());
 }

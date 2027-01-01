@@ -9,6 +9,7 @@ mod look;
 mod panels;
 mod player;
 mod results;
+mod save;
 mod system;
 
 use std::collections::{HashMap, HashSet};
@@ -111,6 +112,7 @@ pub struct Gui {
     query: String,
     minutes: String,
     found: results::Found,
+    saving: Option<save::Saving>,
     info: Option<Track>,
     details: HashMap<TrackId, Result<Details, String>>,
 
@@ -141,6 +143,9 @@ impl App for Gui {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.receive(ui);
+        if self.status.is_some() {
+            self.follow_saving(ui);
+        }
         // 面板的标题在顶部，主界面的播放按钮在底部，提示都要避开
         ui.set_toast_position(match self.panels.is_empty() {
             true => ToastPosition::TopCenter,
@@ -218,6 +223,7 @@ impl Gui {
             query: String::new(),
             minutes: String::new(),
             found: results::Found::default(),
+            saving: None,
             info: None,
             details: HashMap::new(),
             guide_login: false,
@@ -279,6 +285,10 @@ impl Gui {
                 Event::Results(serial, source, page, result) => {
                     self.found.add(serial, source, page, result);
                 }
+                Event::Saved(Ok(path)) => save::notify_saved(ui, "封面", &path),
+                Event::Saved(Err(e)) => {
+                    notify(ui, Tone::Danger, &format!("封面保存失败：{e}"));
+                }
                 Event::Error(error) => {
                     self.settings_held = None;
                     if self.status.is_some() {
@@ -325,6 +335,7 @@ impl Gui {
         {
             notify(ui, Tone::Danger, error);
         }
+        self.follow_downloads(ui, &status);
         self.reported = status.settings.clone();
         if let (Some(_), Some(old)) = (self.settings_held, &self.status) {
             status.settings = old.settings.clone();

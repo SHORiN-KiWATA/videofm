@@ -7,11 +7,15 @@ use cpui::{
     accesskit::Role,
 };
 use ybfm_core::protocol::{Mode, Request, TrackId};
-use ybfm_core::{Appearance, EndBehavior, FavMode, FavScope, Favorite, Source, Track, format_time};
+use ybfm_core::{
+    Appearance, Danmaku, EndBehavior, FavMode, FavScope, Favorite, Level, Source, Track,
+    format_time,
+};
 
 use crate::covers::{Cover, Size};
 use crate::draw::{self, Glyph};
 use crate::look::{Look, WHITE};
+use crate::save::CoverAction;
 use crate::{Gui, IconButton, MAX_CONTENT, Panel, activated, notify, system};
 
 enum Row {
@@ -237,7 +241,11 @@ impl Gui {
         if input.submitted() {
             start = Some(self.query.clone());
         }
-        if start.is_none() && self.found.is_open() && !self.query.trim().is_empty() {
+        if self.found.is_open() && !self.found.is_for(&self.query) {
+            // 改了关键词，旧结果不再有用
+            self.found.close();
+        }
+        if start.is_none() && self.found.is_open() {
             self.results(ui);
             return;
         }
@@ -415,6 +423,7 @@ impl Gui {
 
     fn history_row(&mut self, ui: &mut Ui<'_>, track: &Track) {
         let look = self.look;
+        let mut action = None;
         let id = TrackId::from(track);
         let status = self.status();
         let current = status.track.as_ref().is_some_and(|t| t.same(track));
@@ -428,7 +437,11 @@ impl Gui {
         };
         let row = ui.row().w_fill().h(52).mb(2).px(10).gap(12).rounded(10);
         let (_, row) = row.bg(background).children_with_response(|ui| {
-            song_cell(ui, &look, track, cover, disliked);
+            song_cell(ui, &look, track, cover, disliked, |ui| {
+                ui.row().absolute().inset(0).children(|ui| {
+                    action = self.cover_button(ui, track, (64.0, 36.0), 24.0);
+                });
+            });
             if !hovered {
                 return;
             }
@@ -457,9 +470,17 @@ impl Gui {
         if row.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row.clicked() {
-            self.send(Request::PlayHistory { track: id });
-            self.close();
+        let action = action.or_else(|| row.clicked().then_some(CoverAction::Play));
+        match action {
+            Some(CoverAction::Play | CoverAction::Watch) => {
+                self.send(Request::PlayHistory { track: id });
+                if action == Some(CoverAction::Watch) {
+                    self.watch();
+                }
+                self.close();
+            }
+            Some(action) => self.cover_action(ui, track, action),
+            None => {}
         }
     }
 
@@ -679,7 +700,7 @@ impl Gui {
                     self.toggle_selected(&id);
                 }
             }
-            song_cell(ui, &look, track, cover, false);
+            song_cell(ui, &look, track, cover, false, |_| {});
             if hovered && !self.selecting {
                 ui.row().gap(2).children(|ui| {
                     let small = |icon, label| {
@@ -818,6 +839,26 @@ impl Gui {
                         );
                     });
                 });
+                let has_mpv = self.status().has_mpv;
+                section(ui, &look, "视频", |ui, rows| {
+                    let tip = match has_mpv {
+                        true => "点击封面用 mpv 看视频，关闭后接着听。",
+                        false => "需要先安装 mpv。",
+                    };
+                    rows.setting(ui, "视频观看功能", tip, |ui| {
+                        ui.switch(&mut s.watch, "").aria_label("视频观看功能");
+                    });
+                    let tip = "开启后，下载视频和保存封面都直接存到下载目录。";
+                    rows.setting(ui, "保存时不再询问", tip, |ui| {
+                        ui.switch(&mut s.save_directly, "")
+                            .aria_label("保存时不再询问");
+                    });
+                });
+                if has_mpv && s.watch {
+                    section(ui, &look, "弹幕", |ui, rows| {
+                        danmaku_settings(ui, &look, rows, &mut s.danmaku);
+                    });
+                }
                 section(ui, &look, "外观", |ui, rows| {
                     let tip = "关闭后，主界面显示黑胶唱片。";
                     rows.setting(ui, "显示视频封面", tip, |ui| {
@@ -942,7 +983,7 @@ impl Gui {
                         let mut row = Rows::new(look);
                         row.show(ui, "版本", env!("CARGO_PKG_VERSION"));
                         row.show(ui, "界面框架", "CPUI");
-                        row.show(ui, "播放组件", "Symphonia");
+                        row.show(ui, "播放组件", "Symphonia、mpv（视频）");
                         row.show(ui, "AI 使用说明", "ybfm guide");
                         row.show(ui, "封面缓存", &folder);
                     });
@@ -1040,6 +1081,68 @@ pub(crate) fn segments<T: Copy + PartialEq, const N: usize>(
     });
 }
 
+fn danmaku_settings(ui: &mut Ui<'_>, look: &Look, rows: &mut Rows, d: &mut Danmaku) {
+    let tip = "看 Bilibili 视频时显示弹幕。";
+    rows.setting(ui, "显示弹幕", tip, |ui| {
+        ui.switch(&mut d.on, "").aria_label("显示弹幕");
+    });
+    if !d.on {
+        return;
+    }
+    let tip = "数值越小越透明。";
+    rows.setting(ui, "不透明度", tip, |ui| {
+        ui.row().gap(10).items_center().children(|ui| {
+            let slider = ui.slider(&mut d.opacity, 10..=100).step(5).w(120);
+            slider.aria_label("不透明度");
+            let text = ui.text(format_args!("{}%", d.opacity)).text_size(12);
+            text.muted().tabular_nums(true).w(34).text_align(Align::End);
+        });
+    });
+    let tip = "弹幕占画面上方多大的范围。";
+    rows.setting(ui, "显示区域", tip, |ui| {
+        let items = [(25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")];
+        segments(ui, look, "显示区域", &mut d.area, items);
+    });
+    let tip = "滚动弹幕的移动速度。";
+    rows.setting(ui, "移动速度", tip, |ui| {
+        let items = [
+            (Level::Low, "慢"),
+            (Level::Normal, "适中"),
+            (Level::High, "快"),
+        ];
+        segments(ui, look, "移动速度", &mut d.speed, items);
+    });
+    rows.setting(ui, "文字大小", "弹幕文字的大小。", |ui| {
+        let items = [
+            (Level::Low, "小"),
+            (Level::Normal, "标准"),
+            (Level::High, "大"),
+        ];
+        segments(ui, look, "文字大小", &mut d.size, items);
+    });
+    rows.setting(
+        ui,
+        "屏蔽顶部弹幕",
+        "不显示固定在顶部的弹幕。",
+        |ui| {
+            ui.switch(&mut d.hide_top, "").aria_label("屏蔽顶部弹幕");
+        },
+    );
+    rows.setting(
+        ui,
+        "屏蔽底部弹幕",
+        "不显示固定在底部的弹幕。",
+        |ui| {
+            ui.switch(&mut d.hide_bottom, "").aria_label("屏蔽底部弹幕");
+        },
+    );
+    let tip = "使用网页端的屏蔽词、屏蔽用户和智能屏蔽，需要登录。";
+    rows.setting(ui, "沿用 Bilibili 屏蔽设置", tip, |ui| {
+        ui.switch(&mut d.site_rules, "")
+            .aria_label("沿用 Bilibili 屏蔽设置");
+    });
+}
+
 /// 音源的标志。
 fn badge(ui: &mut Ui<'_>, source: Source) {
     let (name, color) = match source {
@@ -1053,7 +1156,14 @@ fn badge(ui: &mut Ui<'_>, source: Source) {
 }
 
 /// 缩略图、标题和说明，收藏列表和播放历史共用。
-fn song_cell(ui: &mut Ui<'_>, look: &Look, track: &Track, cover: Option<Cover>, faded: bool) {
+fn song_cell(
+    ui: &mut Ui<'_>,
+    look: &Look,
+    track: &Track,
+    cover: Option<Cover>,
+    faded: bool,
+    over: impl FnOnce(&mut Ui<'_>),
+) {
     let thumb = ui.stack().size(64, 36).rounded(6).overflow_hidden();
     let opacity = if faded { 0.45 } else { 1.0 };
     thumb.bg(look.fill).opacity(opacity).children(|ui| {
@@ -1068,6 +1178,7 @@ fn song_cell(ui: &mut Ui<'_>, look: &Look, track: &Track, cover: Option<Cover>, 
                 ui.image(&cover.bitmap).size(w, h);
             });
         }
+        over(ui);
     });
     ui.column().w_fill().opacity(opacity).children(|ui| {
         let title = ui.text(&track.title).line_height(20).font_medium().w_fill();

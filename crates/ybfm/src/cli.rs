@@ -8,7 +8,10 @@ use std::time::{Duration, Instant};
 use qrcode::QrCode;
 use qrcode::render::unicode::Dense1x2;
 use serde_json::json;
-use ybfm_core::protocol::{LoginPhase, Mode, Playback, Request, Response, Status, TrackId};
+use ybfm_core::files;
+use ybfm_core::protocol::{
+    DownloadState, LoginPhase, Mode, Playback, Request, Response, Status, TrackId, display,
+};
 use ybfm_core::{EndBehavior, FavMode, Settings, Source, format_time};
 use ybfm_ipc::Connection;
 
@@ -31,6 +34,8 @@ ybfm：Bilibili 和 YouTube 音频播放器
   mute             静音或取消静音
   timer <分钟>     定时暂停，0 为取消
   info             查看当前视频的信息和简介
+  video [close]    用 mpv 看当前视频；close 关闭视频，接着听
+  download [文件]  下载当前视频，默认保存到下载目录
   fav              收藏或取消收藏当前歌曲
   favs [play|remove|rename]
   dislike          不感兴趣：换下一首，以后不再播放
@@ -131,6 +136,10 @@ pub fn run(args: Vec<String>) -> Outcome {
             Err(_) => usage("请输入定时的分钟数"),
         },
         ("info", []) => cli.info(),
+        ("video", []) => cli.act(Request::OpenVideo { display: display() }),
+        ("video", ["close"]) => cli.act(Request::CloseVideo),
+        ("download", []) => cli.download(None),
+        ("download", [path]) => cli.download(Some(path)),
         ("fav", []) => cli.act(Request::ToggleFavorite),
         ("favs", rest) => cli.favorites(rest),
         ("dislike", []) => cli.dislike(),
@@ -326,6 +335,57 @@ impl Cli {
         print(&text)
     }
 
+    fn download(&self, path: Option<&str>) -> Outcome {
+        let mut connection = service::connect(&self.paths)?;
+        let status = self.ask(&mut connection, &Request::Status)?;
+        let Some(track) = status.track else {
+            return Err(Failure::Failed("当前没有播放内容".into()));
+        };
+        let path = match path {
+            Some(path) => std::path::absolute(path)?,
+            None => {
+                let part = status.part.as_ref().map(|p| p.title.as_str());
+                let folder = files::downloads(&self.paths.user_config);
+                files::unused(&folder, &files::stem(&track, part), "mp4")
+            }
+        };
+        let request = Request::Download {
+            track,
+            path: path.clone(),
+        };
+        let mut status = self.ask(&mut connection, &request)?;
+        let mut shown = 0;
+        loop {
+            if !self.wait {
+                break;
+            }
+            let job = status.downloads.iter().rfind(|d| d.path == path);
+            match job.map(|d| &d.state) {
+                Some(DownloadState::Running(done)) => {
+                    let percent = (done * 100.0) as u32;
+                    if percent >= shown + 10 {
+                        shown = percent;
+                        eprintln!("已下载 {percent}%");
+                    }
+                }
+                Some(DownloadState::Done) => break,
+                Some(DownloadState::Failed(e)) => return Err(Failure::Failed(e.clone())),
+                None => return Err(Failure::Failed("下载已取消".into())),
+            }
+            thread::sleep(Duration::from_millis(200));
+            status = self.ask(&mut connection, &Request::Status)?;
+        }
+        let text = if self.wait {
+            "已保存到"
+        } else {
+            "正在下载到"
+        };
+        match self.json {
+            true => self.print_json(&path),
+            false => print(&format!("{text} {}\n", path.display())),
+        }
+    }
+
     fn played(&self) -> Outcome {
         let mut connection = service::connect(&self.paths)?;
         let status = self.ask(&mut connection, &Request::Status)?;
@@ -477,13 +537,19 @@ impl Cli {
             }),
             ["end", "loop"] => self.change(|s| s.end_behavior = EndBehavior::Loop),
             ["end", "pause"] => self.change(|s| s.end_behavior = EndBehavior::Pause),
+            ["watch", "on"] => self.change(|s| s.watch = true),
+            ["watch", "off"] => self.change(|s| s.watch = false),
+            ["danmaku", "on"] => self.change(|s| s.danmaku.on = true),
+            ["danmaku", "off"] => self.change(|s| s.danmaku.on = false),
             ["music", "on"] => self.change(|s| s.music_only = true),
             ["music", "off"] => self.change(|s| s.music_only = false),
             ["results", "on"] => self.change(|s| s.show_results = true),
             ["results", "off"] => self.change(|s| s.show_results = false),
             ["favs", "loop"] => self.change(|s| s.fav_mode = FavMode::Loop),
             ["favs", "sequential"] => self.change(|s| s.fav_mode = FavMode::Sequential),
-            _ => usage("设置名称或值无效，可用名称为 source、end、favs、results 和 music"),
+            _ => usage(
+                "设置名称或值无效，可用名称为 source、end、favs、results、music、watch 和 danmaku",
+            ),
         }
     }
 
@@ -506,11 +572,13 @@ impl Cli {
         } else {
             "sequential"
         };
+        let on = |on| if on { "on" } else { "off" };
+        let (watch, danmaku) = (on(s.watch), on(s.danmaku.on));
         let music = if s.music_only { "on" } else { "off" };
         let results = if s.show_results { "on" } else { "off" };
         let muted = if s.muted { "（静音）" } else { "" };
         print(&format!(
-            "volume {}{muted}\nsource {source}\nend {end}\nfavs {favs}\nresults {results}\nmusic {music}\n",
+            "volume {}{muted}\nsource {source}\nend {end}\nfavs {favs}\nresults {results}\nmusic {music}\nwatch {watch}\ndanmaku {danmaku}\n",
             s.volume
         ))
     }
