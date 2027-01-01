@@ -20,14 +20,15 @@ use crate::service;
 
 const GUIDE: &str = include_str!("guide.md");
 const HELP: &str = "\
-听视频不啦（videofm）：Bilibili 和 YouTube 音频播放器
+听视频不啦（videofm）：Bilibili、YouTube 和 Bilibili 直播的音频播放器
 
 用法：videofm <命令> [--json] [--no-wait] [--limit <条数>]
 
   gui              打开界面
   fm [关键词]      开始随机 FM
   search <关键词>  列出搜索结果；加 --play <编号> 从该结果开始播放，
-                   加 --queue <编号,编号> 加入播放列表，加 --sort views 按播放量、newest 按最新排序
+                   加 --queue <编号,编号> 加入播放列表，加 --sort views 按播放量、newest 按最新排序，
+                   加 --live 列出正在直播的直播间
   queue [play|remove <编号>|clear]
                    查看播放列表，播放或移出其中一个，或清空
   status           查看播放状态
@@ -252,6 +253,10 @@ impl Cli {
                 status.error.unwrap_or_else(|| "没有可以播放的歌曲".into()),
             ));
         }
+        // 例如直播间没有开播，会停在原处
+        if let (Playback::Paused, Some(error)) = (status.playback, &status.error) {
+            return Err(Failure::Failed(error.clone()));
+        }
         let (state, mut value) = playback(&status);
         let Some(track) = &status.track else {
             return self.tell((state, value));
@@ -381,12 +386,14 @@ impl Cli {
     /// 列出各音源的第一页，或者播放、排队其中几个。
     fn search(&self, words: &[&str]) -> Outcome {
         let (mut play, mut queue, mut sort, mut rest) = (None, None, None, Vec::new());
+        let mut live = false;
         let mut words = words.iter();
         while let Some(&word) = words.next() {
             match word {
                 "--play" => play = words.next().copied().or(Some("")),
                 "--queue" => queue = words.next().copied().or(Some("")),
                 "--sort" => sort = Some(read_sort(words.next().copied().unwrap_or_default())?),
+                "--live" => live = true,
                 _ => rest.push(word),
             }
         }
@@ -398,13 +405,14 @@ impl Cli {
         let mut connection = service::connect(&self.paths)?;
         let settings = self.ask(&mut connection, &Request::Status)?.settings;
         let mut lists = Vec::new();
-        for (source, on) in [
-            (Source::Bilibili, settings.bilibili),
-            (Source::Youtube, settings.youtube),
-        ] {
-            if !on {
-                continue;
-            }
+        let mut sources = settings.sources();
+        // 直播单独列出，不和视频混在一起
+        if live || sources == [Source::BiliLive] {
+            sources = vec![Source::BiliLive];
+        } else {
+            sources.retain(|s| !s.is_live());
+        }
+        for source in sources {
             let request = Request::Search {
                 query: query.clone(),
                 source,
@@ -631,10 +639,12 @@ impl Cli {
     fn set(&self, args: &[&str]) -> Outcome {
         match args {
             [] => self.current(&[]),
-            ["source", source @ ("bilibili" | "youtube" | "both")] => {
+            ["source", names] => {
+                let sources = read_sources(names)?;
                 self.change(&["source"], |s| {
-                    s.bilibili = *source != "youtube";
-                    s.youtube = *source != "bilibili";
+                    for source in Source::ALL {
+                        s.set_source(source, sources.contains(&source));
+                    }
                 })
             }
             ["end", "loop"] => self.change(&["end"], |s| s.end_behavior = EndBehavior::Loop),
@@ -664,11 +674,8 @@ impl Cli {
     /// 名称和值与 `set` 命令的写法一致。`names` 为空时输出全部。
     fn show_settings(&self, s: &Settings, names: &[&str]) -> Outcome {
         let on = |on| json!(if on { "on" } else { "off" });
-        let source = match (s.bilibili, s.youtube) {
-            (true, true) => "both",
-            (true, false) => "bilibili",
-            _ => "youtube",
-        };
+        let chosen = SOURCES.iter().filter(|(_, source)| s.has_source(*source));
+        let source = chosen.map(|(name, _)| *name).collect::<Vec<_>>().join(",");
         let all = [
             ("volume", json!(s.volume)),
             ("muted", json!(s.muted)),
@@ -730,16 +737,23 @@ impl Cli {
                 "description": details.description,
             }));
         }
-        let views = details.views.map(|n| format!(" · {n} 次播放"));
+        let live = track.is_live();
+        let views = details.views.map(|n| match live {
+            true => format!(" · 人气 {n}"),
+            false => format!(" · {n} 次播放"),
+        });
         let views = views.unwrap_or_default();
-        let published = published.map(|date| format!(" · {date} 发布"));
+        let published = published.map(|date| match live {
+            true => format!(" · {date} 开播"),
+            false => format!(" · {date} 发布"),
+        });
         let published = published.unwrap_or_default();
         print(&format!(
             "{}\n{} · {} · {} · {}{}{}\n{}\n\n{}\n",
             track.title,
             track.artist,
             track.source.label(),
-            format_time(track.duration),
+            track.length(),
             details.quality,
             views,
             published,
@@ -843,18 +857,50 @@ fn pick<'a>(mut list: impl Iterator<Item = &'a Track>, number: &str) -> Outcome<
     }
 }
 
+const SOURCES: [(&str, Source); 3] = [
+    ("bilibili", Source::Bilibili),
+    ("youtube", Source::Youtube),
+    ("live", Source::BiliLive),
+];
+
+/// 逗号分隔的音源，`both` 为两个视频音源。
+fn read_sources(text: &str) -> Outcome<Vec<Source>> {
+    if text == "both" {
+        return Ok(vec![Source::Bilibili, Source::Youtube]);
+    }
+    let find = |name: &str| SOURCES.iter().find(|(n, _)| *n == name.trim());
+    let sources: Option<Vec<_>> = (text.split(','))
+        .map(|name| find(name).map(|(_, source)| *source))
+        .collect();
+    match sources {
+        Some(sources) => Ok(sources),
+        None => usage("音源可选 bilibili、youtube 和 live，多个用逗号分隔"),
+    }
+}
+
 fn brief(number: usize, t: &Track) -> Value {
-    json!({
+    let mut value = json!({
         "n": number,
         "title": t.title,
         "artist": t.artist,
         "source": t.source,
-        "duration": t.duration,
-    })
+    });
+    match (t.is_live(), t.online) {
+        (false, _) => value["duration"] = json!(t.duration),
+        (true, Some(online)) => value["online"] = json!(online),
+        (true, None) => {}
+    }
+    value
 }
 
 fn line(number: usize, t: &Track, prefix: &str) -> String {
-    let (time, source) = (format_time(t.duration), t.source.label());
+    let source = t.source.label();
+    let time = match (t.is_live(), t.online) {
+        (true, Some(n)) => format!("人气 {n}"),
+        // 收藏和历史里不知道现在有没有开播
+        (true, None) => String::new(),
+        (false, _) => t.length(),
+    };
     format!(
         "{number}  {prefix}{}  {}  {source} {time}\n",
         t.title, t.artist
@@ -882,7 +928,9 @@ fn summary(s: &Status) -> Value {
         put("source", json!(track.source));
         put("url", json!(track.url));
         put("position", json!(s.position as u32));
-        put("duration", json!(s.duration as u32));
+        if !track.is_live() {
+            put("duration", json!(s.duration as u32));
+        }
         put("favorite", json!(s.favorite));
     }
     if let Some(part) = &s.part {
@@ -918,12 +966,18 @@ fn describe(status: &Status) -> String {
     };
     let mut text = match &status.track {
         Some(track) => format!(
-            "{state}：{}\n{} · {} · {} / {}{}\n{mode}\n",
+            "{state}：{}\n{} · {} · {}{}\n{mode}\n",
             track.title,
             track.artist,
             track.source.label(),
-            format_time(status.position as u32),
-            format_time(status.duration as u32),
+            match track.is_live() {
+                true => format!("已听 {}", format_time(status.position as u32)),
+                false => format!(
+                    "{} / {}",
+                    format_time(status.position as u32),
+                    format_time(status.duration as u32)
+                ),
+            },
             if status.favorite { " · 已收藏" } else { "" },
         ),
         None => format!("{state}\n{mode}\n"),

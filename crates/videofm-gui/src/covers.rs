@@ -139,6 +139,7 @@ fn file_name((id, size): &Key) -> String {
     let source = match id.source {
         Source::Bilibili => "bilibili",
         Source::Youtube => "youtube",
+        Source::BiliLive => "bili-live",
     };
     let safe: String = id
         .id
@@ -162,8 +163,12 @@ fn file_name((id, size): &Key) -> String {
 /// 两个网站都能按需要的大小给图。
 fn address(track: &Track, size: Size) -> String {
     match (track.source, size) {
-        (Source::Bilibili, Size::Large) => format!("{}@712w.jpg", track.cover_url),
-        (Source::Bilibili, Size::Thumb) => format!("{}@160w_90h_1c.jpg", track.cover_url),
+        (Source::Bilibili | Source::BiliLive, Size::Large) => {
+            format!("{}@712w.jpg", track.cover_url)
+        }
+        (Source::Bilibili | Source::BiliLive, Size::Thumb) => {
+            format!("{}@160w_90h_1c.jpg", track.cover_url)
+        }
         (Source::Youtube, Size::Large) => track.cover_url.clone(),
         (Source::Youtube, Size::Thumb) => {
             format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id)

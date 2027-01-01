@@ -70,6 +70,7 @@ mod tests {
             artist: String::new(),
             duration: 1,
             part: 1,
+            online: None,
             url: String::new(),
             cover_url: String::new(),
         };

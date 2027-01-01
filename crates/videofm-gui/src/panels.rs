@@ -41,7 +41,7 @@ impl Gui {
     pub(crate) fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
         let title = match panel {
             Panel::Onboarding => return self.onboarding(ui),
-            Panel::Login(Source::Bilibili) => "登录 Bilibili",
+            Panel::Login(Source::Bilibili | Source::BiliLive) => "登录 Bilibili",
             Panel::Login(Source::Youtube) => "登录 YouTube",
             Panel::Search => "搜索",
             Panel::History => "播放历史",
@@ -137,7 +137,8 @@ impl Gui {
                     ui.column().w_fill().mt(28).gap(10).children(|ui| {
                         if login {
                             let settings = &self.status().settings;
-                            let (bilibili, youtube) = (settings.bilibili, settings.youtube);
+                            let bilibili = settings.bilibili || settings.bili_live;
+                            let youtube = settings.youtube;
                             if bilibili {
                                 self.account_card(ui, Source::Bilibili, "使用手机客户端扫码登录");
                             }
@@ -147,14 +148,15 @@ impl Gui {
                         } else {
                             self.source_card(ui, Source::Bilibili, "华语、ACG 和翻唱内容较多");
                             self.source_card(ui, Source::Youtube, "全球音乐内容，需要安装 yt-dlp");
+                            self.source_card(ui, Source::BiliLive, "收听和观看直播，不进入随机 FM");
                         }
                     });
                 });
                 let status = self.status();
                 let settings = &status.settings;
-                let ready = settings.bilibili || settings.youtube;
-                let logged_in = (settings.bilibili && status.account(Source::Bilibili).is_some())
-                    || (settings.youtube && status.account(Source::Youtube).is_some());
+                let sources = settings.sources();
+                let ready = !sources.is_empty();
+                let logged_in = sources.iter().any(|s| status.account(*s).is_some());
                 let label = if login && !logged_in {
                     "跳过"
                 } else {
@@ -220,10 +222,7 @@ impl Gui {
     fn source_card(&mut self, ui: &mut Ui<'_>, source: Source, about: &str) {
         let look = self.look;
         let settings = &self.status().settings;
-        let mut on = match source {
-            Source::Bilibili => settings.bilibili,
-            Source::Youtube => settings.youtube,
-        };
+        let mut on = settings.has_source(source);
         let background = if on { look.accent_soft } else { look.fill };
         let card = ui.row().w_fill().p(14).gap(12).rounded(14).bg(background);
         let (_, card) = card.children_with_response(|ui| {
@@ -249,19 +248,11 @@ impl Gui {
     }
 
     fn set_source(&mut self, ui: &mut Ui<'_>, source: Source, on: bool) {
-        let settings = &self.status().settings;
-        let other = match source {
-            Source::Bilibili => settings.youtube,
-            Source::Youtube => settings.bilibili,
-        };
-        if !on && !other {
+        if !on && self.status().settings.sources() == [source] {
             notify(ui, Tone::Warning, "请至少保留一个音源");
             return;
         }
-        self.change_settings(ui, |s| match source {
-            Source::Bilibili => s.bilibili = on,
-            Source::Youtube => s.youtube = on,
-        });
+        self.change_settings(ui, |s| s.set_source(source, on));
     }
 
     // ---- 搜索 ----
@@ -415,13 +406,21 @@ impl Gui {
                     let author = match track.source {
                         Source::Bilibili => "UP 主",
                         Source::Youtube => "频道",
+                        Source::BiliLive => "主播",
                     };
                     row.show(ui, author, &track.artist);
                     row.show(ui, "音源", track.source.label());
-                    row.show(ui, "发布时间", &published);
-                    row.show(ui, "播放量", &views);
+                    let live = track.is_live();
+                    let (time, seen) = match live {
+                        true => ("开播时间", "人气"),
+                        false => ("发布时间", "播放量"),
+                    };
+                    row.show(ui, time, &published);
+                    row.show(ui, seen, &views);
                     row.show(ui, "音质", &quality);
-                    row.show(ui, "时长", format_time(track.duration));
+                    if !live {
+                        row.show(ui, "时长", format_time(track.duration));
+                    }
                 });
                 caption(ui, "简介");
                 card(ui, &look).py(12).children(|ui| {
@@ -968,17 +967,20 @@ impl Gui {
             .gap(16)
             .children_with_response(|ui| {
                 section(ui, &look, "音源", |ui, rows| {
-                    for source in [Source::Bilibili, Source::Youtube] {
-                        let tip = "搜索和随机 FM 会使用已开启的音源。";
+                    for source in Source::ALL {
+                        let tip = match source.is_live() {
+                            true => "搜索时列出正在直播的直播间，与 Bilibili 共用登录。",
+                            false => "搜索和随机 FM 会使用已开启的音源。",
+                        };
                         rows.setting(ui, source.label(), tip, |ui| {
-                            let on = match source {
-                                Source::Bilibili => &mut s.bilibili,
-                                Source::Youtube => &mut s.youtube,
-                            };
+                            let mut on = s.has_source(source);
                             ui.row().gap(10).items_center().children(|ui| {
-                                self.login_button(ui, source);
-                                ui.switch(on, "").aria_label(source.label());
+                                if !source.is_live() {
+                                    self.login_button(ui, source);
+                                }
+                                ui.switch(&mut on, "").aria_label(source.label());
                             });
+                            s.set_source(source, on);
                         });
                     }
                 });
@@ -1372,6 +1374,7 @@ fn badge(ui: &mut Ui<'_>, source: Source) {
     let (name, color) = match source {
         Source::Bilibili => ("BILI", Color::hex(0xcc3b70)),
         Source::Youtube => ("YT", Color::hex(0xd3322b)),
+        Source::BiliLive => ("LIVE", Color::hex(0x7a52c7)),
     };
     let badge = ui.row().size(38, 38).center().rounded(10).bg(color);
     badge.children(|ui| {
@@ -1431,7 +1434,7 @@ fn song_cell(
     ui.column().w_fill().opacity(opacity).children(|ui| {
         let title = ui.text(&track.title).line_height(20).font_medium().w_fill();
         title.truncate();
-        let (source, time) = (track.source.label(), format_time(track.duration));
+        let (source, time) = (track.source.label(), track.length());
         let about = match faded {
             true => ui.text(format_args!("不感兴趣 · {} · {source}", track.artist)),
             false => ui.text(format_args!("{} · {source} · {time}", track.artist)),
@@ -1496,7 +1499,7 @@ impl Rows {
 }
 
 /// 一万以上写成“12.3万”“1.2亿”。
-fn count(n: u64) -> String {
+pub(crate) fn count(n: u64) -> String {
     let (unit, name) = match n {
         0..10_000 => return n.to_string(),
         10_000..100_000_000 => (10_000, "万"),

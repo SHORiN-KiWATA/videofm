@@ -5,6 +5,7 @@
 
 mod decode;
 mod layout;
+mod live;
 mod net;
 mod output;
 #[cfg(target_os = "linux")]
@@ -70,6 +71,27 @@ impl Player {
     /// 换成播放这个音频，从第 `at` 秒开始，并取消暂停。
     /// `urls` 是内容相同的几个地址，前面的不行就用后面的。
     pub fn load<S: AsRef<str>>(&self, urls: &[S], headers: &[(String, String)], at: f64) -> Entry {
+        self.start(urls, headers, at, false)
+    }
+
+    /// 收听直播（FLV）。位置从 `at` 开始累计，只表示听了多久。不会自然播完，断开后
+    /// 会自己重连，连不上才报告失败。
+    pub fn load_live<S: AsRef<str>>(
+        &self,
+        urls: &[S],
+        headers: &[(String, String)],
+        at: f64,
+    ) -> Entry {
+        self.start(urls, headers, at, true)
+    }
+
+    fn start<S: AsRef<str>>(
+        &self,
+        urls: &[S],
+        headers: &[(String, String)],
+        at: f64,
+        live: bool,
+    ) -> Entry {
         let mut state = self.shared.lock();
         state.entries += 1;
         let entry = state.entries;
@@ -77,6 +99,7 @@ impl Player {
             entry,
             urls: urls.iter().map(|u| u.as_ref().to_owned()).collect(),
             headers: headers.to_vec(),
+            live,
         }));
         state.duration = None;
         state.paused = false;

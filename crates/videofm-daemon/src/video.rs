@@ -5,11 +5,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use videofm_core::Danmaku;
 use videofm_core::protocol::{self, Download};
 use videofm_source::{Comments, Video};
 use videofm_video::{Event, Options, Window};
+
+/// 直播至少看了这么久，断流后才重新打开。
+const REOPEN_AFTER: Duration = Duration::from_secs(10);
 
 /// 正在看的视频。丢弃时关闭窗口。
 pub struct Watching {
@@ -19,6 +23,7 @@ pub struct Watching {
     start: f64,
     window: Option<Window>,
     retried: bool,
+    opened: Instant,
     size: (u32, u32),
     comments: Option<Comments>,
     /// 弹幕文件，已经交给 mpv 时才有。
@@ -34,6 +39,7 @@ impl Watching {
             start,
             window: None,
             retried: false,
+            opened: Instant::now(),
             size: (0, 0),
             comments: None,
             file: None,
@@ -53,6 +59,7 @@ impl Watching {
         events: impl Fn(Event) + Send + 'static,
     ) -> io::Result<()> {
         self.size = video.size;
+        self.opened = Instant::now();
         let options = Options {
             title,
             start: self.start,
@@ -63,6 +70,14 @@ impl Watching {
         };
         self.window = Some(Window::open(video, &options, events)?);
         Ok(())
+    }
+
+    /// 直播断流后准备重新打开。刚打开就断的不再试，返回假。
+    pub fn reopen(&mut self) -> bool {
+        self.start = self.position();
+        self.window = None;
+        self.state = protocol::Video::Opening;
+        self.opened.elapsed() > REOPEN_AFTER
     }
 
     /// 没放出来时是否再试一次，只有第一次为真。

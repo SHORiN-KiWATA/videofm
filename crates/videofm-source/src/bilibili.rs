@@ -98,9 +98,13 @@ impl Bilibili {
         (response.and_then(|mut r| r.body_mut().read_to_vec())).map_err(|e| bad(&e.to_string()))
     }
 
-    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Error> {
+    pub(crate) fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Error> {
+        self.get_url(&format!("{API}{path}"), query)
+    }
+
+    pub(crate) fn get_url(&self, url: &str, query: &[(&str, &str)]) -> Result<Value, Error> {
         let cookie = self.cookie()?;
-        let (body, _) = self.fetch(&format!("{API}{path}"), query, &cookie)?;
+        let (body, _) = self.fetch(url, query, &cookie)?;
         unwrap(body)
     }
 
@@ -235,6 +239,7 @@ impl Bilibili {
             duration: page["duration"].as_f64().unwrap_or(0.0),
             chat: view["aid"].as_u64().map(|aid| (cid, aid)),
             relay: Some(Arc::new(relay)),
+            live: false,
         })
     }
 
@@ -322,11 +327,12 @@ impl Bilibili {
                     .map(|p| p["part"].as_str().unwrap_or_default().trim().to_owned())
                     .collect(),
             },
+            title: None,
         })
     }
 }
 
-fn headers() -> Vec<(String, String)> {
+pub(crate) fn headers() -> Vec<(String, String)> {
     vec![
         ("Referer".into(), REFERER.into()),
         ("User-Agent".into(), UA.into()),
@@ -373,7 +379,7 @@ fn unwrap(mut body: Value) -> Result<Value, Error> {
     }
 }
 
-fn bad(message: &str) -> Error {
+pub(crate) fn bad(message: &str) -> Error {
     Error(format!("Bilibili：{message}"))
 }
 
@@ -401,13 +407,19 @@ fn parse_track(item: &Value) -> Option<Track> {
         title: plain_text(item["title"].as_str()?),
         artist: plain_text(item["author"].as_str().unwrap_or_default()),
         part: 0,
+        online: None,
         duration: parse_duration(item["duration"].as_str()?)?,
         url: format!("https://www.bilibili.com/video/{id}"),
-        cover_url: match cover.strip_prefix("//") {
-            Some(rest) => format!("https://{rest}"),
-            None => cover.replacen("http://", "https://", 1),
-        },
+        cover_url: secure(cover),
     })
+}
+
+/// 补全图片地址。
+pub(crate) fn secure(url: &str) -> String {
+    match url.strip_prefix("//") {
+        Some(rest) => format!("https://{rest}"),
+        None => url.replacen("http://", "https://", 1),
+    }
 }
 
 /// 接口给的是 `分:秒`，分钟可以超过 60。
@@ -420,7 +432,7 @@ fn parse_duration(text: &str) -> Option<u32> {
 }
 
 /// 去掉搜索高亮标签，还原 HTML 实体。
-fn plain_text(html: &str) -> String {
+pub(crate) fn plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(start) = rest.find("<em").or_else(|| rest.find("</em")) {

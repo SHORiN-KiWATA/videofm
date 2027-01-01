@@ -12,13 +12,14 @@ use videofm_core::protocol::{
 use videofm_core::{EndBehavior, FavMode, Sort, Source, Track};
 use videofm_daemon::{Backend, Engine, Handle, Now, Store};
 use videofm_player::Output;
-use videofm_source::{Comments, Error, Poll, Progress, Stream, Ticket, Video as Movie};
+use videofm_source::{Comments, Error, OFFLINE, Poll, Progress, Stream, Ticket, Video as Movie};
 
 /// 关键词就是剧本：`短` 每首半秒，`坏` 全部放不了，`空` 搜不到，`断网` 搜索出错。
 #[derive(Default)]
 struct Fake {
     searches: AtomicU32,
     music: AtomicBool,
+    offline: AtomicBool,
     sort: Mutex<Sort>,
     videos: AtomicU32,
     polls: AtomicU32,
@@ -49,8 +50,9 @@ impl Backend for Fake {
             source,
             title: format!("{query} {i}"),
             artist: "测试".into(),
-            duration: 1,
+            duration: if source.is_live() { 0 } else { 1 },
             part: 0,
+            online: None,
             url: String::new(),
             cover_url: String::new(),
         };
@@ -129,6 +131,23 @@ impl Backend for Fake {
     }
 
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+        if track.is_live() {
+            if self.offline.load(Ordering::Relaxed) {
+                return Err(Error(OFFLINE.into()));
+            }
+            let media = concat!(env!("CARGO_MANIFEST_DIR"), "/../videofm-player/tests/media");
+            return Ok(Stream {
+                // 第二个地址不存在，重连时会失败
+                urls: vec![format!("{media}/live.flv"), format!("{media}/none.flv")],
+                headers: Vec::new(),
+                quality: "测试音质".into(),
+                views: None,
+                published: None,
+                description: String::new(),
+                parts: Vec::new(),
+                title: Some("新标题".into()),
+            });
+        }
         let name = match track.title.starts_with('短') {
             true => "short",
             false => "long",
@@ -150,6 +169,7 @@ impl Backend for Fake {
                 true => vec!["上".into(), "中".into(), "下".into()],
                 false => Vec::new(),
             },
+            title: None,
         })
     }
 }
@@ -375,7 +395,7 @@ fn a_broken_file_is_set_aside() {
 fn rejects_bad_requests() {
     let rig = Rig::new("reject");
     let mut settings = rig.ask(Request::Status).settings;
-    (settings.bilibili, settings.youtube) = (false, false);
+    (settings.bilibili, settings.youtube, settings.bili_live) = (false, false, false);
     for request in [
         Request::SetSettings { settings },
         Request::ToggleFavorite,
@@ -982,4 +1002,67 @@ fn quitting_tells_the_windows() {
     rig.ask(Request::Quit);
     rig.engine.take().unwrap().join().unwrap();
     assert!(window.iter().any(|push| push == Push::Quit));
+}
+
+fn rooms(query: &str) -> Vec<Track> {
+    Fake::default()
+        .search(Source::BiliLive, query, 1, false, Sort::Recommended)
+        .unwrap()
+}
+
+/// 暂停后继续累计收听时长；下播后停在原处，播放列表里有内容就接着放。
+#[test]
+fn live_pauses_resumes_and_ends() {
+    let rig = Rig::new("live");
+    let play = || {
+        rig.ask(Request::PlayResults {
+            query: "房".into(),
+            tracks: rooms("房"),
+            index: 1,
+        })
+    };
+    play();
+    assert_eq!(rig.playing().title, "新标题");
+    let status = rig.until("听了一会", |s| s.position > 0.3);
+    assert_eq!(status.duration, 0.0);
+    let seek = rig.handle.request(Request::Seek { seconds: 1.0 });
+    assert!(matches!(seek, Response::Error(e) if e.contains("直播")));
+
+    let heard = rig.ask(Request::Pause).position;
+    assert!(heard > 0.3);
+    rig.ask(Request::Play);
+    rig.until("接着累计", |s| {
+        s.playback == Playback::Playing && s.position > heard + 0.1
+    });
+
+    rig.backend.offline.store(true, Ordering::Relaxed);
+    let status = rig.until("下播", |s| s.playback == Playback::Paused);
+    assert_eq!(status.error.as_deref(), Some("直播已结束"));
+    assert_eq!(status.track.unwrap().id, "房-1-1");
+
+    // 换一个没开播的，不会自己跳到别的直播间
+    rig.ask(Request::Next);
+    let status = rig.until("未开播", |s| s.playback == Playback::Paused);
+    assert_eq!(status.error.as_deref(), Some(OFFLINE));
+    assert_eq!(status.track.unwrap().id, "房-1-2");
+
+    let tracks = Fake::default().search(Source::Bilibili, "长", 1, false, Sort::Recommended);
+    let tracks = tracks.unwrap()[..1].to_vec();
+    rig.ask(Request::Enqueue { tracks });
+    play();
+    assert_eq!(rig.playing().id, "长-1-0");
+}
+
+/// 随机 FM 不混入直播，只开启直播时除外。
+#[test]
+fn fm_avoids_live() {
+    let rig = Rig::new("live-fm");
+    rig.fm("长");
+    assert!(!rig.playing().source.is_live());
+    assert_eq!(rig.backend.searches.load(Ordering::Relaxed), 2);
+    let mut settings = rig.ask(Request::Status).settings;
+    (settings.bilibili, settings.youtube) = (false, false);
+    rig.ask(Request::SetSettings { settings });
+    rig.fm("长");
+    assert!(rig.playing().is_live());
 }

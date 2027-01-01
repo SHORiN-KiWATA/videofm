@@ -49,6 +49,11 @@ impl Qr {
 
 impl Gui {
     pub(crate) fn open_login(&mut self, source: Source) {
+        // 直播和视频是同一个账号
+        let source = match source {
+            Source::BiliLive => Source::Bilibili,
+            source => source,
+        };
         // YouTube 要先选浏览器
         if source == Source::Bilibili {
             self.start_login(source, None);
@@ -84,7 +89,7 @@ impl Gui {
 
     pub(crate) fn login(&mut self, ui: &mut Ui<'_>, source: Source) {
         match source {
-            Source::Bilibili => self.scan(ui),
+            Source::Bilibili | Source::BiliLive => self.scan(ui),
             Source::Youtube => self.browsers(ui),
         }
     }

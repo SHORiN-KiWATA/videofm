@@ -13,6 +13,8 @@ pub struct Task {
     pub entry: Entry,
     pub urls: Vec<String>,
     pub headers: Vec<(String, String)>,
+    /// 直播：没有时长，断开后接着收听最新的。
+    pub live: bool,
 }
 
 #[derive(Default)]

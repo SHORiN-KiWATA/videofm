@@ -4,12 +4,12 @@ use std::collections::{HashMap, HashSet};
 
 use cpui::{Align, Bitmap, Color, CursorIcon, IconName, Tone, Ui};
 use videofm_core::protocol::{Request, TrackId};
-use videofm_core::{Sort, Source, Track, format_time};
+use videofm_core::{Sort, Source, Track};
 
 use crate::covers::Size;
 use crate::draw::Glyph;
 use crate::look::WHITE;
-use crate::panels::{picked_mark, segments};
+use crate::panels::{count, picked_mark, segments};
 use crate::save::CoverAction;
 use crate::{Gui, IconButton, Panel, activated, notify};
 
@@ -164,14 +164,7 @@ impl Gui {
     }
 
     fn sources(&self) -> Vec<Source> {
-        let settings = &self.status().settings;
-        [
-            (Source::Bilibili, settings.bilibili),
-            (Source::Youtube, settings.youtube),
-        ]
-        .into_iter()
-        .filter_map(|(source, on)| on.then_some(source))
-        .collect()
+        self.status().settings.sources()
     }
 
     /// 取下一页。
@@ -202,11 +195,13 @@ impl Gui {
                 self.picking_bar(ui);
                 return;
             }
-            if let [a, b] = sources[..] {
-                let items = [(a, a.label()), (b, b.label())];
-                segments(ui, &look, "音源", &mut source, items);
-            } else {
-                ui.text("搜索结果").text_size(12).muted();
+            let item = |s: Source| (s, s.label());
+            match sources[..] {
+                [a, b] => segments(ui, &look, "音源", &mut source, [a, b].map(item)),
+                [a, b, c] => segments(ui, &look, "音源", &mut source, [a, b, c].map(item)),
+                _ => {
+                    ui.text("搜索结果").text_size(12).muted();
+                }
             }
             let mut queue = IconButton::new(&look, Glyph::Icon(IconName::List), "播放列表");
             if !self.found.flights.is_empty() {
@@ -220,11 +215,20 @@ impl Gui {
             ui.spacer();
             let (label, other) = match self.found.sort {
                 Sort::Recommended => ("按推荐", Sort::Views),
+                Sort::Views if source.is_live() => ("按人气", Sort::Newest),
                 Sort::Views => ("按播放量", Sort::Newest),
                 Sort::Newest => ("按最新", Sort::Recommended),
             };
-            let button = ui.button(label).ghost().small().icon(IconName::Sort);
-            if button.tooltip("切换排序方式").clicked() {
+            // 三个音源时，窄窗口放不下文字
+            let clicked = if sources.len() > 2 && ui.window_size().0 < 380.0 {
+                let button = IconButton::new(&look, Glyph::Icon(IconName::Sort), label);
+                let button = button.size(30.0, 16.0).show(ui, &look);
+                activated(ui, &button)
+            } else {
+                let button = ui.button(label).ghost().small().icon(IconName::Sort);
+                button.tooltip("切换排序方式").clicked()
+            };
+            if clicked {
                 sort = Some(other);
             }
             let select = IconButton::new(&look, Glyph::Icon(IconName::SquareCheck), "多选");
@@ -263,7 +267,10 @@ impl Gui {
                     ui.text("正在搜索…").text_size(12).muted();
                     return;
                 }
-                let text = error.as_deref().unwrap_or("未找到相关内容");
+                let text = error.as_deref().unwrap_or(match source.is_live() {
+                    true => "未找到正在直播的直播间",
+                    false => "未找到相关内容",
+                });
                 ui.text(text).muted().w_fill().text_align(Align::Center);
                 if error.is_some() && ui.button("重试").small().clicked() {
                     self.fetch(source);
@@ -572,7 +579,7 @@ impl Gui {
                 }
                 let time = ui.row().absolute().right(4).bottom(4).px(4).rounded(4);
                 time.bg(Color::hex(0).alpha(0.7)).children(|ui| {
-                    let time = ui.text(format_time(track.duration)).text_size(10);
+                    let time = ui.text(track.length()).text_size(10);
                     time.line_height(15).text_color(WHITE);
                 });
                 if !picking {
@@ -586,7 +593,12 @@ impl Gui {
             ui.column().w_fill().gap(2).children(|ui| {
                 let title = ui.text(&track.title).text_size(13).line_height(18);
                 title.font_medium().w_fill().line_clamp(2);
-                let artist = ui.text(&track.artist).text_size(12).line_height(16);
+                let about = match track.online {
+                    Some(n) => format!("{} · 人气 {}", track.artist, count(n.into())),
+                    None if track.is_live() => format!("{} · 未开播", track.artist),
+                    None => track.artist.clone(),
+                };
+                let artist = ui.text(&about).text_size(12).line_height(16);
                 artist.muted().w_fill().truncate();
             });
             if picking {

@@ -343,6 +343,11 @@ impl Status {
     }
 
     pub fn account(&self, source: Source) -> Option<&str> {
+        // 直播和视频是同一个账号
+        let source = match source {
+            Source::BiliLive => Source::Bilibili,
+            source => source,
+        };
         let account = self.accounts.iter().find(|a| a.source == source)?;
         Some(&account.name)
     }

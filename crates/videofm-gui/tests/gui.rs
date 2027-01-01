@@ -41,6 +41,7 @@ fn track(source: Source, id: &str, title: &str, artist: &str, duration: u32) -> 
         artist: artist.into(),
         duration,
         part: 0,
+        online: None,
         url: format!("https://example.com/{id}"),
         cover_url: "http://127.0.0.1:9/none".into(),
     }
@@ -115,13 +116,16 @@ fn found(source: Source, page: u32, i: u32) -> Track {
         0 => format!("黑桐谷歌【影之刃零】全收集一周目最高难度 游戏视频攻略解说 {page}-{i}"),
         _ => format!("影之刃零 {page}-{i}"),
     };
-    track(
-        source,
-        &format!("{page}-{i}"),
-        &title,
-        "黑桐谷歌",
-        651 + i * 300,
-    )
+    let id = format!("{page}-{i}");
+    let track = track(source, &id, &title, "黑桐谷歌", 651 + i * 300);
+    match source.is_live() {
+        true => Track {
+            online: Some(12_345 + i * 1000),
+            duration: 0,
+            ..track
+        },
+        false => track,
+    }
 }
 
 fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
@@ -669,6 +673,9 @@ fn settings() {
     t.ui.click(Role::Switch, "YouTube");
     t.run(300);
     t.sent(&["\"youtube\":false", "\"bilibili\":true"]);
+    t.ui.click(Role::Switch, "Bili 直播");
+    t.run(300);
+    t.sent(&["\"bili_live\":false"]);
     t.ui.click(Role::Switch, "Bilibili");
     t.run(300);
     assert_eq!(t.requests().len(), 0, "不能关掉最后一个音源");
@@ -984,4 +991,51 @@ fn going_back_keeps_the_scroll_position() {
     t.click("登录 Bilibili");
     t.click("关闭");
     assert_eq!(top(&t), before);
+}
+
+/// 直播：列表里显示人气，主界面没有进度条，也不能下载。
+#[test]
+fn listens_to_live_rooms() {
+    let mut t = Test::new("live", status());
+    t.click("搜索");
+    t.ui.type_text("影之刃零");
+    t.ui.key(Key::Enter);
+    t.run(400);
+    t.ui.click(Role::RadioButton, "Bili 直播");
+    t.run(400);
+    assert!(t.has("黑桐谷歌 · 人气 1.3万"));
+    t.shot("live-results");
+    t.ui.resize(340.0, 460.0);
+    t.run(300);
+    t.shot("live-results-small");
+    t.ui.resize(WIDTH, HEIGHT);
+    t.run(300);
+    t.click("按推荐");
+    assert!(t.ui.find(Role::Button, "按人气").is_some());
+    let row = t.ui.get(Role::Label, "影之刃零 1-1").rect();
+    t.ui.move_to((row.x + 10.0, row.y + 5.0));
+    t.run(300);
+    t.click("视频信息");
+    assert!(t.has("开播时间") && t.has("主播") && !t.has("时长"));
+    t.shot("live-info");
+    t.click("关闭");
+    t.ui.key(Key::Escape);
+    t.run(400);
+
+    assert!(t.ui.find(Role::Slider, "播放进度").is_some());
+    {
+        let status = &mut t.fake.lock().unwrap().status;
+        status.track = Some(found(Source::BiliLive, 1, 1));
+        (status.position, status.duration) = (54.0, 0.0);
+    }
+    t.run(400);
+    t.shot("live-player");
+    assert!(t.has("直播中"), "没有显示直播中");
+    assert!(t.has("已听 00:54"), "没有显示时长");
+    assert!(t.ui.find(Role::Slider, "播放进度").is_none());
+    t.shot("live-player");
+    t.ui.secondary_click(Role::Button, "看直播 影之刃零 1-1");
+    t.run(300);
+    assert!(t.ui.find(Role::MenuItem, "下载视频").is_none());
+    assert!(t.ui.find(Role::MenuItem, "看直播").is_some());
 }

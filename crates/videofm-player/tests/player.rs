@@ -100,6 +100,27 @@ fn serve(mut stream: TcpStream, seen: &AtomicU32, act: &dyn Fn(u32) -> Act) -> O
     }
 }
 
+/// 直播断开后接着收听，一直连不上才算失败。
+#[test]
+fn live_reconnects_until_refused() {
+    let (base, count) = server(|n| match n {
+        0 | 1 => Act::Serve,
+        _ => Act::Refuse,
+    });
+    let (player, events) = start();
+    let entry = player.load_live(&[format!("{base}/live.flv")], &[], 100.0);
+    assert_eq!(next(&events), Event::Started(entry));
+    assert_eq!(player.duration(), None);
+    let Event::Failed(failed, reason) = next(&events) else {
+        panic!("应当失败");
+    };
+    assert_eq!(failed, entry);
+    assert!(reason.contains("403"), "{reason}");
+    assert!(count.load(Ordering::SeqCst) >= 4);
+    let heard = player.position() - 100.0;
+    assert!(heard > 1.5, "只听了 {heard} 秒");
+}
+
 #[test]
 fn plays_to_the_end() {
     let (player, events) = start();

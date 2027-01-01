@@ -9,6 +9,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm search 三体 有声书 --play 3   从第 3 个结果开始按顺序播放；有多集的视频会逐集播放
     videofm search 三体 --queue 2,5       把第 2、5 个结果加入播放列表，当前视频放完后依次播放
     videofm search 三体 --sort views      按播放量排序，newest 按最新，recommended 为网站推荐顺序；播放或排队时要带上同样的 --sort，编号才对得上
+    videofm search 周杰伦 --live           列出正在直播的直播间（也可以写房间号或直播间链接），同样可以加 --play、--queue、--sort
     videofm queue            查看播放列表；queue play 2 立即播放，queue remove 2 移出，queue clear 清空
     videofm status           查看播放状态
     videofm next             下一首（prev 上一首）
@@ -27,6 +28,10 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm gui              打开界面（会一直占用终端，直到关窗）
     videofm quit             停止播放，退出后台并关闭窗口
 
+## 直播
+
+直播没有进度和时长，不能 `seek`、`download`；暂停后再播放，收听的是最新内容。状态里的 `position` 是已听的秒数。`videofm video` 可以用 mpv 看直播，暂时没有弹幕。随机 FM 不会播放直播。主播下播后，播放列表里还有内容就接着播放，没有就停下。
+
 ## 收藏
 
     videofm fav              收藏当前歌曲，再执行一次取消收藏；按搜索关键词自动分组
@@ -42,7 +47,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
 ## 设置
 
     videofm set                       列出全部设置
-    videofm set source bilibili       音源：bilibili、youtube 或 both
+    videofm set source bilibili,live  音源：bilibili、youtube、live（Bilibili 直播），多个用逗号分隔
     videofm set end pause             单曲播完后：loop 继续播放，pause 暂停
     videofm set favs sequential       收藏播放：loop 循环，sequential 顺序
     videofm set queue shuffle         播放列表：sequential 按顺序（默认），shuffle 随机

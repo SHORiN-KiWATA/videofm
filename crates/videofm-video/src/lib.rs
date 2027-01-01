@@ -81,7 +81,6 @@ impl Window {
                 "--demuxer-max-back-bytes=24MiB",
             ])
             .args(["--sub-ass-override=no", "--input-ipc-client=fd://0"])
-            .arg(format!("--start={:.3}", options.start.max(0.0)))
             .arg(format!("--volume={}", options.volume))
             .arg(format!(
                 "--mute={}",
@@ -89,6 +88,14 @@ impl Window {
             ))
             .arg(format!("--force-media-title={}", options.title))
             .envs(options.display.iter().map(|(k, v)| (k, v)));
+        // 直播的位置从零算起，加上之前听过的时间
+        let base = match video.live {
+            true => options.start.max(0.0),
+            false => {
+                command.arg(format!("--start={:.3}", options.start.max(0.0)));
+                0.0
+            }
+        };
         if video.relay.is_some() {
             // 设了代理时，本机的地址也不能走代理
             for name in ["no_proxy", "NO_PROXY"] {
@@ -136,7 +143,7 @@ impl Window {
         let (child, position) = (window.child.clone(), window.position.clone());
         let (setting, sound) = (window.setting.clone(), (options.volume, options.muted));
         thread::spawn(move || {
-            let last = follow(ours, &position, &setting, sound, &events);
+            let last = follow(ours, (&position, base), &setting, sound, &events);
             let _ = lock(&child).wait();
             events(last);
         });
@@ -200,7 +207,7 @@ fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
 /// 一直读到 mpv 退出，返回最后的结果。
 fn follow(
     stream: UnixStream,
-    position: &AtomicU64,
+    (position, base): (&AtomicU64, f64),
     setting: &AtomicUsize,
     mut sound: (u8, bool),
     events: &impl Fn(Event),
@@ -235,7 +242,7 @@ fn follow(
             }
             Some("property-change") => {
                 if let Some(at) = message["data"].as_f64() {
-                    position.store(at.max(0.0).to_bits(), Ordering::Relaxed);
+                    position.store((base + at.max(0.0)).to_bits(), Ordering::Relaxed);
                 }
             }
             Some("playback-restart") if !started => {
@@ -283,9 +290,15 @@ mod tests {
             + &change("mute", json!(true));
         theirs.write_all(text.as_bytes()).unwrap();
         drop(theirs);
-        follow(ours, &AtomicU64::new(0), &setting, (75, false), &|e| {
-            let _ = sender.send(e);
-        });
+        follow(
+            ours,
+            (&AtomicU64::new(0), 0.0),
+            &setting,
+            (75, false),
+            &|e| {
+                let _ = sender.send(e);
+            },
+        );
         drop(sender);
         let sound = |volume, muted| Event::Sound { volume, muted };
         let seen: Vec<Event> = events.iter().collect();

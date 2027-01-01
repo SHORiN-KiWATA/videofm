@@ -83,6 +83,7 @@ impl Store {
                 url: String::new(),
                 cover_url: String::new(),
                 part: 0,
+                online: None,
             },
         };
         Ok(saved.into_iter().map(fill).collect())

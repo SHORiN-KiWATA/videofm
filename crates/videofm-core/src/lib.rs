@@ -10,13 +10,22 @@ use serde::{Deserialize, Serialize};
 pub enum Source {
     Bilibili,
     Youtube,
+    BiliLive,
 }
 
 impl Source {
+    pub const ALL: [Source; 3] = [Source::Bilibili, Source::Youtube, Source::BiliLive];
+
+    /// 直播没有时长，不能跳转，也不会自己放完。
+    pub fn is_live(self) -> bool {
+        self == Source::BiliLive
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Source::Bilibili => "Bilibili",
             Source::Youtube => "YouTube",
+            Source::BiliLive => "Bili 直播",
         }
     }
 }
@@ -34,11 +43,26 @@ pub struct Track {
     /// 分集视频的第几集，从 0 开始。
     #[serde(default)]
     pub part: u32,
+    /// 搜到时直播间的人气，没有开播时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub online: Option<u32>,
 }
 
 impl Track {
     pub fn same(&self, other: &Track) -> bool {
         self.source == other.source && self.id == other.id
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.source.is_live()
+    }
+
+    /// 显示用的时长，直播没有时长。
+    pub fn length(&self) -> String {
+        match self.is_live() {
+            true => "直播".into(),
+            false => format_time(self.duration),
+        }
     }
 }
 
@@ -85,6 +109,7 @@ pub struct Settings {
     pub onboarded: bool,
     pub bilibili: bool,
     pub youtube: bool,
+    pub bili_live: bool,
     pub fav_mode: FavMode,
     pub fav_scope: FavScope,
     /// 播放列表随机播放，关闭时按顺序。
@@ -113,6 +138,7 @@ impl Default for Settings {
             onboarded: false,
             bilibili: true,
             youtube: true,
+            bili_live: true,
             fav_mode: FavMode::Loop,
             fav_scope: FavScope::Group,
             queue_shuffle: false,
@@ -128,6 +154,31 @@ impl Default for Settings {
             volume: 75,
             muted: false,
         }
+    }
+}
+
+impl Settings {
+    pub fn set_source(&mut self, source: Source, on: bool) {
+        let setting = match source {
+            Source::Bilibili => &mut self.bilibili,
+            Source::Youtube => &mut self.youtube,
+            Source::BiliLive => &mut self.bili_live,
+        };
+        *setting = on;
+    }
+
+    pub fn has_source(&self, source: Source) -> bool {
+        match source {
+            Source::Bilibili => self.bilibili,
+            Source::Youtube => self.youtube,
+            Source::BiliLive => self.bili_live,
+        }
+    }
+
+    /// 已开启的音源。
+    pub fn sources(&self) -> Vec<Source> {
+        let all = Source::ALL.into_iter();
+        all.filter(|s| self.has_source(*s)).collect()
     }
 }
 
@@ -198,6 +249,12 @@ pub fn format_date(seconds: i64) -> Option<String> {
     let time = chrono::DateTime::from_timestamp(seconds, 0)?;
     let time = time.with_timezone(&chrono::Local);
     Some(time.format("%Y-%m-%d %H:%M").to_string())
+}
+
+/// 网站给的北京时间，例如 `2026-12-30 18:05:00`，换成 Unix 秒。
+pub fn parse_beijing_time(text: &str) -> Option<i64> {
+    let time = chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").ok()?;
+    Some(time.and_utc().timestamp() - 8 * 3600)
 }
 
 #[cfg(test)]

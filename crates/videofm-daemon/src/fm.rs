@@ -89,6 +89,7 @@ mod tests {
             artist: String::new(),
             duration: 200,
             part: 0,
+            online: None,
             url: String::new(),
             cover_url: String::new(),
         })

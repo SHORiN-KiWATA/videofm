@@ -223,6 +223,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
         views: data["view_count"].as_u64(),
         published: data["timestamp"].as_i64(),
         parts: Vec::new(),
+        title: None,
     })
 }
 
@@ -249,6 +250,7 @@ fn video(track: &Track, browser: Option<&str>) -> Result<Video, Error> {
         duration: data["duration"].as_f64().unwrap_or(0.0),
         chat: None,
         relay: None,
+        live: false,
     })
 }
 
@@ -331,6 +333,7 @@ fn parse_track(item: &Value) -> Option<Track> {
             .to_owned(),
         // 直播、频道和播放列表没有时长，跳过
         part: 0,
+        online: None,
         duration: item["duration"].as_f64().filter(|d| *d >= 1.0)? as u32,
         url: format!("https://www.youtube.com/watch?v={id}"),
         cover_url: item["thumbnails"]

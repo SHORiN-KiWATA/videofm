@@ -3,12 +3,14 @@
 mod bilibili;
 mod danmaku;
 mod download;
+mod live;
 mod relay;
 mod youtube;
 
 pub use bilibili::{Poll, Ticket};
 pub use danmaku::{Comment, Comments, Kind, Rules};
 pub use download::Progress;
+pub use live::OFFLINE;
 pub use relay::Relay;
 
 use std::fmt;
@@ -33,6 +35,8 @@ pub struct Stream {
     pub published: Option<i64>,
     /// 各集的标题，只有一集时为空。
     pub parts: Vec<String>,
+    /// 直播间现在的标题，随时会变。
+    pub title: Option<String>,
 }
 
 /// 看视频需要的地址。
@@ -48,6 +52,7 @@ pub struct Video {
     pub chat: Option<(u64, u64)>,
     /// 地址由它提供，看完之前要留着。
     pub relay: Option<Arc<Relay>>,
+    pub live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -81,6 +86,7 @@ impl Sources {
         match source {
             Source::Bilibili => self.bilibili.search(query, page, music, sort),
             Source::Youtube => self.youtube.search(query, page, sort),
+            Source::BiliLive => self.bilibili.search_live(query, page, sort),
         }
     }
 
@@ -120,6 +126,7 @@ impl Sources {
         match track.source {
             Source::Bilibili => self.bilibili.resolve(track),
             Source::Youtube => self.youtube.resolve(track),
+            Source::BiliLive => self.bilibili.listen_live(track),
         }
     }
 
@@ -127,6 +134,7 @@ impl Sources {
         match track.source {
             Source::Bilibili => self.bilibili.video(track),
             Source::Youtube => self.youtube.video(track),
+            Source::BiliLive => self.bilibili.watch_live(track),
         }
     }
 
@@ -144,6 +152,7 @@ impl Sources {
         match track.source {
             Source::Bilibili => self.bilibili.download(track, path, progress),
             Source::Youtube => self.youtube.download(track, path, progress),
+            Source::BiliLive => Err(Error("直播不能下载".into())),
         }
     }
 }

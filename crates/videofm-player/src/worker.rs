@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::decode::{Decoder, Source};
 use crate::layout::{Kind, Layout};
+use crate::live;
 use crate::net::Client;
 use crate::output::{Output, Stream};
 use crate::shared::{CHANNELS, Shared, State, Task};
@@ -103,6 +104,9 @@ pub fn run(shared: &Arc<Shared>, output: Output, events: &Sender<Event>) {
 
 impl Worker<'_> {
     fn play(&mut self, task: &Arc<Task>, turn: u64, at: f64) -> Result<(), Stop> {
+        if task.live {
+            return self.play_live(task, turn);
+        }
         let (client, layout) = self.open(task, turn)?;
         let first = layout.find(at);
         let from = layout.parts[first].start;
@@ -140,6 +144,23 @@ impl Worker<'_> {
         }
         self.wait_until(turn, |state| state.pending() == 0)?;
         Ok(())
+    }
+
+    fn play_live(&mut self, task: &Arc<Task>, turn: u64) -> Result<(), Stop> {
+        let source = Source {
+            shared: self.shared.clone(),
+            turn,
+            chunk: Cursor::default(),
+        };
+        {
+            let (shared, task) = (self.shared.clone(), task.clone());
+            thread::spawn(move || live::download(&shared, turn, &task));
+        }
+        let mut decoder = Decoder::new(source, Kind::Aac)?;
+        while let Some(block) = decoder.next()? {
+            self.queue(task, turn, block.rate, block.samples)?;
+        }
+        Err(Stop::Failed("直播已中断".into()))
     }
 
     fn open(&mut self, task: &Task, turn: u64) -> Result<(Client, Arc<Layout>), Stop> {

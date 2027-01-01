@@ -2,7 +2,7 @@
 
 use cpui::{Align, BoxShadow, CursorIcon, IconName, Key, Motion, Rect, Side, Ui, accesskit::Role};
 use videofm_core::protocol::{Mode, Playback, Request};
-use videofm_core::{Source, format_time};
+use videofm_core::{Source, Track, format_time};
 
 use crate::draw::{self, Glyph};
 use crate::look::{BILIBILI, BLACK, WHITE, YOUTUBE};
@@ -142,10 +142,9 @@ impl Gui {
                 }
             }
             if let Some(source) = source {
-                let dot = if source == Source::Bilibili {
-                    BILIBILI
-                } else {
-                    YOUTUBE
+                let dot = match source {
+                    Source::Bilibili | Source::BiliLive => BILIBILI,
+                    Source::Youtube => YOUTUBE,
                 };
                 let tag = ui.row().absolute().right(10).bottom(10).h(22).px(9).gap(6);
                 tag.rounded_full()
@@ -173,7 +172,11 @@ impl Gui {
         let look = self.look;
         let tint = if covered { self.tint } else { look.accent };
         let playing = self.status().playback == Playback::Playing;
-        let ratio = (self.position / self.status().duration.max(1.0)).clamp(0.0, 1.0) as f32;
+        let live = self.status().track.as_ref().is_some_and(Track::is_live);
+        let ratio = match live {
+            true => 0.0,
+            false => (self.position / self.status().duration.max(1.0)).clamp(0.0, 1.0) as f32,
+        };
         let target = if playing { -1.0 + ratio * 24.0 } else { -14.0 };
         let motion = Motion::new(0.62).cubic_bezier(0.22, 1.0, 0.36, 1.0);
         let arm = ui.animate_with("arm", target / 40.0, motion) * 40.0;
@@ -364,6 +367,10 @@ impl Gui {
 
     fn progress(&mut self, ui: &mut Ui<'_>, frame: Frame) {
         let look = self.look;
+        if self.status().track.as_ref().is_some_and(Track::is_live) {
+            self.live_progress(ui, frame);
+            return;
+        }
         let duration = self.status().duration;
         let position = self
             .seeking
@@ -429,6 +436,30 @@ impl Gui {
                 self.position_held = Some(ui.elapsed() + HOLD);
                 self.send(Request::Seek { seconds });
             }
+        });
+    }
+
+    /// 直播没有进度，只显示状态和已经听了多久。
+    fn live_progress(&mut self, ui: &mut Ui<'_>, frame: Frame) {
+        let look = self.look;
+        let status = self.status();
+        let on = status.playback == Playback::Playing || status.video.is_some();
+        let (text, color) = match (on, status.playback) {
+            (true, _) => ("直播中", look.accent),
+            (_, Playback::Loading) => ("正在连接直播…", look.dim),
+            _ => ("直播已暂停", look.dim),
+        };
+        let heard = format_time(self.position as u32);
+        let row = ui.row().w(frame.width).h(24).mt(8).gap(8);
+        row.items_center().justify_center().children(|ui| {
+            ui.row()
+                .size(7, 7)
+                .rounded_full()
+                .bg(color)
+                .children(|_| {});
+            ui.text(text).text_size(12).text_color(color);
+            let heard = ui.text(format_args!("已听 {heard}")).text_size(12).muted();
+            heard.tabular_nums(true);
         });
     }
 

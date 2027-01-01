@@ -15,7 +15,9 @@ use videofm_core::protocol::{
 };
 use videofm_core::{EndBehavior, FavMode, Favorite, Settings, Sort, Source, Track};
 use videofm_player::{Entry, Event, Output, Player};
-use videofm_source::{Comments, Error, MAX_PAGE, Poll, Progress, Sources, Stream, Ticket, Video};
+use videofm_source::{
+    Comments, Error, MAX_PAGE, OFFLINE, Poll, Progress, Sources, Stream, Ticket, Video,
+};
 
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
@@ -27,6 +29,8 @@ const FRAME: Duration = Duration::from_millis(33);
 const TICK: Duration = Duration::from_secs(1);
 /// 直链会过期，预先取得的超过这个时间就重新取。
 const STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// 直播随时会下播，地址只用来马上播放。
+const LIVE_LIFETIME: Duration = Duration::from_secs(5);
 /// 连续这么多首放不出来就停下。搜索结果里常有已失效的视频，少了会误停。
 const MAX_FAILURES: u32 = 6;
 /// 下载记录最多留这么多条。
@@ -270,6 +274,13 @@ pub struct Engine {
     save_at: Option<Instant>,
 }
 
+fn lifetime(track: &Track) -> Duration {
+    match track.is_live() {
+        true => LIVE_LIFETIME,
+        false => STREAM_LIFETIME,
+    }
+}
+
 impl Engine {
     /// 读取存档并准备好引擎，随后调用 [`Engine::run`]。
     pub fn new(
@@ -494,6 +505,9 @@ impl Engine {
             true => session.position,
             false => 0.0,
         };
+        if self.is_live() {
+            self.position = 0.0;
+        }
         self.parts = session.parts;
         self.picked = session.picked;
         self.aside = session.aside;
@@ -622,7 +636,8 @@ impl Engine {
             Request::Seek { seconds } => self.seek(seconds)?,
             Request::PlayHistory { track } => self.play_history(&track)?,
             Request::ClearHistory => self.save_played(Vec::new())?,
-            Request::AddFavorite { track, group } => {
+            Request::AddFavorite { mut track, group } => {
+                track.online = None;
                 self.change_favorites(|favorites| {
                     if !favorites.iter().any(|f| f.track.same(&track)) {
                         favorites.insert(0, Favorite { group, track });
@@ -649,7 +664,7 @@ impl Engine {
             Request::Logout { source } => {
                 self.login = None;
                 match source {
-                    Source::Bilibili => self.set_account(None)?,
+                    Source::Bilibili | Source::BiliLive => self.set_account(None)?,
                     Source::Youtube => self.set_browser(None)?,
                 }
             }
@@ -815,14 +830,11 @@ impl Engine {
         }
     }
 
+    /// 随机 FM 用哪些音源。直播不会自己放完，只开启了直播时才用。
     fn enabled_sources(&self) -> Vec<Source> {
-        [
-            (Source::Bilibili, self.settings.bilibili),
-            (Source::Youtube, self.settings.youtube),
-        ]
-        .into_iter()
-        .filter_map(|(source, on)| on.then_some(source))
-        .collect()
+        let all = self.settings.sources();
+        let videos: Vec<_> = all.iter().copied().filter(|s| !s.is_live()).collect();
+        if videos.is_empty() { all } else { videos }
     }
 
     fn found(&mut self, result: Result<Vec<Track>, Error>) {
@@ -1004,7 +1016,7 @@ impl Engine {
 
     fn previous(&mut self) {
         self.failures = 0;
-        if self.now() > RESTART_AFTER {
+        if !self.is_live() && self.now() > RESTART_AFTER {
             let _ = self.seek(0.0);
             return;
         }
@@ -1051,12 +1063,12 @@ impl Engine {
     /// 提前取好下一首的直链，切歌时不用等。
     fn prepare_next(&mut self) {
         if let Some(track) = self.other_part(1) {
-            self.resolve(&track);
+            self.prepare(&track);
             return;
         }
         if let Some(index) = self.next_queued() {
             let track = self.queue[index].clone();
-            self.resolve(&track);
+            self.prepare(&track);
             return;
         }
         let next = match &self.mode {
@@ -1073,7 +1085,7 @@ impl Engine {
             }
         };
         if let Some(track) = next {
-            self.resolve(&track);
+            self.prepare(&track);
         }
     }
 
@@ -1112,7 +1124,7 @@ impl Engine {
         let fresh = self
             .streams
             .get(&id)
-            .filter(|r| r.at.elapsed() < STREAM_LIFETIME);
+            .filter(|r| r.at.elapsed() < lifetime(&track));
         let Some(stream) = fresh.map(|r| r.stream.clone()) else {
             self.resolve(&track);
             return;
@@ -1120,8 +1132,20 @@ impl Engine {
         self.parts.clone_from(&stream.parts);
         let at = std::mem::take(&mut self.resume_at);
         self.position = at;
-        self.entry = Some(self.player.load(&stream.urls, &stream.headers, at));
+        self.entry = Some(match track.is_live() {
+            true => self.player.load_live(&stream.urls, &stream.headers, at),
+            false => self.player.load(&stream.urls, &stream.headers, at),
+        });
+        if let (Some(title), Some(track)) = (stream.title, &mut self.track) {
+            track.title = title;
+        }
         self.dirty = true;
+    }
+
+    fn prepare(&mut self, track: &Track) {
+        if !track.is_live() {
+            self.resolve(track);
+        }
     }
 
     fn resolve(&mut self, track: &Track) {
@@ -1129,7 +1153,7 @@ impl Engine {
         let fresh = self
             .streams
             .get(&id)
-            .is_some_and(|r| r.at.elapsed() < STREAM_LIFETIME);
+            .is_some_and(|r| r.at.elapsed() < lifetime(track));
         if fresh || self.resolving.contains(&id) {
             return;
         }
@@ -1254,7 +1278,31 @@ impl Engine {
         self.load();
     }
 
-    fn failed(&mut self, reason: String) {
+    fn is_live(&self) -> bool {
+        self.track.as_ref().is_some_and(Track::is_live)
+    }
+
+    /// 直播放不下去了，是否停在这里。自动轮到的换下一个，自己选的和听过的停下。
+    fn stays_on_live(&self) -> bool {
+        self.is_live()
+            && self.queue.is_empty()
+            && self.aside.is_none()
+            && match self.mode {
+                Mode::Results { .. } => true,
+                Mode::Favorites { .. } => self.position > 0.0,
+                Mode::Fm { .. } => false,
+            }
+    }
+
+    fn failed(&mut self, mut reason: String) {
+        if reason == OFFLINE && self.position > 0.0 {
+            reason = "直播已结束".into();
+        }
+        if self.stays_on_live() {
+            self.finish();
+            self.error = Some(reason);
+            return;
+        }
         self.failures += 1;
         if self.failures >= MAX_FAILURES
             || matches!(self.mode, Mode::Favorites { .. }) && self.favorites.len() < 2
@@ -1292,6 +1340,12 @@ impl Engine {
             return;
         }
         match self.playback {
+            // 直播不能停在原处，继续时重新连接，收听最新的
+            Playback::Playing if self.is_live() => {
+                self.resume_at = self.now();
+                self.halt();
+                self.playback = Playback::Paused;
+            }
             Playback::Playing => {
                 self.now();
                 self.player.set_pause(true);
@@ -1310,12 +1364,18 @@ impl Engine {
     /// 正在看视频时关掉它，从看到的地方接着听。
     fn resume(&mut self) -> Result<(), String> {
         if let Some(video) = self.video.take() {
-            self.seek(video.position())?;
+            match self.is_live() {
+                true => {
+                    self.resume_at = video.position();
+                    self.position = self.resume_at;
+                }
+                false => self.seek(video.position())?,
+            }
         }
         if matches!(self.playback, Playback::Playing | Playback::Loading) {
             return Ok(());
         }
-        let ended = self.entry.is_none() && self.position >= self.duration;
+        let ended = !self.is_live() && self.entry.is_none() && self.position >= self.duration;
         if ended && !self.queue.is_empty() {
             self.failures = 0;
             self.advance(false);
@@ -1346,6 +1406,9 @@ impl Engine {
         if !seconds.is_finite() {
             return Err("播放位置无效".into());
         }
+        if self.is_live() {
+            return Err("直播不能跳转".into());
+        }
         let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
         if let Some(video) = &mut self.video {
             video.seek(seconds);
@@ -1370,9 +1433,11 @@ impl Engine {
 
     /// 真正出声之后才记入历史。重复播放的只留最近一次。
     fn note_played(&mut self) {
-        let Some(track) = self.track.clone() else {
+        let Some(mut track) = self.track.clone() else {
             return;
         };
+        // 人气很快就过时了，不存
+        track.online = None;
         if self
             .played
             .last()
@@ -1449,7 +1514,7 @@ impl Engine {
 
     fn start_login(&mut self, source: Source, browser: Option<String>) -> Result<(), String> {
         let browser = match source {
-            Source::Bilibili => None,
+            Source::Bilibili | Source::BiliLive => None,
             Source::Youtube => Some(browser.ok_or("请选择浏览器")?),
         };
         let outbox = self.outbox.clone();
@@ -1627,6 +1692,15 @@ impl Engine {
                 self.failures = 0;
                 self.note_played();
             }
+            Event::Closed { ended: true } if self.is_live() => {
+                // 断流了就重新打开，已经下播的会在取地址时发现
+                let again = self.video.as_mut().is_some_and(Watching::reopen);
+                if let (true, Some(video), Some(track)) = (again, &self.video, &self.track) {
+                    self.find_video(video.serial, track.clone(), false);
+                } else if let Err(e) = self.resume() {
+                    self.error = Some(e);
+                }
+            }
             Event::Closed { ended: true } => {
                 self.video = None;
                 self.advance(true);
@@ -1670,6 +1744,9 @@ impl Engine {
     }
 
     fn start_download(&mut self, track: Track, path: PathBuf) -> Result<(), String> {
+        if track.is_live() {
+            return Err("直播不能下载".into());
+        }
         let folder = path.parent().filter(|_| path.is_absolute());
         let folder = folder.ok_or("保存位置应为完整路径")?;
         let id = episode(&track);
@@ -1801,7 +1878,7 @@ impl Engine {
     }
 
     fn set_settings(&mut self, mut settings: Settings) -> Result<(), String> {
-        if !settings.bilibili && !settings.youtube {
+        if settings.sources().is_empty() {
             return Err("请至少保留一个音源".into());
         }
         settings.volume = settings.volume.min(100);

@@ -61,6 +61,7 @@ impl Gui {
         let watching = status.video.filter(|_| current);
         let label = match watching {
             Some(_) => "关闭视频，继续听",
+            None if track.is_live() => "看直播",
             None => "看视频",
         };
         let id = TrackId::from(track);
@@ -100,6 +101,7 @@ impl Gui {
             } else if w > 150.0 {
                 let text = match watching {
                     Some(Video::Opening) => "正在打开视频…",
+                    _ if track.is_live() => "正在看直播",
                     _ => "正在看视频",
                 };
                 let font = Font::ui(14.0);
@@ -246,6 +248,7 @@ pub(crate) fn cover_menu(ui: &mut Ui<'_>, status: &Status, track: &Track) -> Opt
         let current = status.track.as_ref().is_some_and(|t| t.same(track));
         let (label, action) = match status.video.is_some() && current {
             true => ("关闭视频", CoverAction::CloseVideo),
+            false if track.is_live() => ("看直播", CoverAction::Watch),
             false => ("看视频", CoverAction::Watch),
         };
         if ui.menu_item(label).icon(IconName::Film).clicked() {
@@ -260,6 +263,7 @@ pub(crate) fn cover_menu(ui: &mut Ui<'_>, status: &Status, track: &Track) -> Opt
                 chosen = Some(CoverAction::CancelDownload);
             }
         }
+        None if track.is_live() => {}
         None => {
             if ui.menu_item("下载视频").icon(IconName::Download).clicked() {
                 chosen = Some(CoverAction::Download);
