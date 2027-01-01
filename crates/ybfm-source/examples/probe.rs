@@ -8,7 +8,7 @@ fn main() {
     for source in [Source::Bilibili, Source::Youtube] {
         for page in [1, ybfm_source::MAX_PAGE] {
             let t = Instant::now();
-            match sources.search(source, &query, page) {
+            match sources.search(source, &query, page, true) {
                 Ok(list) => {
                     println!(
                         "{} 第{page}页 {} 首 {:?}",

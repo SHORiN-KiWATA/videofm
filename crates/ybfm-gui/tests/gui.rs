@@ -38,6 +38,7 @@ fn track(source: Source, id: &str, title: &str, artist: &str, duration: u32) -> 
         title: title.into(),
         artist: artist.into(),
         duration,
+        part: 0,
         url: format!("https://example.com/{id}"),
         cover_url: "http://127.0.0.1:9/none".into(),
     }
@@ -83,6 +84,7 @@ fn status() -> Status {
             query: "日语".into(),
         },
         track: Some(favorites[0].track.clone()),
+        part: None,
         position: 54.0,
         duration: 245.0,
         favorite: true,
@@ -102,6 +104,20 @@ fn status() -> Status {
     }
 }
 
+fn found(source: Source, page: u32, i: u32) -> Track {
+    let title = match i % 2 {
+        0 => format!("黑桐谷歌【影之刃零】全收集一周目最高难度 游戏视频攻略解说 {page}-{i}"),
+        _ => format!("影之刃零 {page}-{i}"),
+    };
+    track(
+        source,
+        &format!("{page}-{i}"),
+        &title,
+        "黑桐谷歌",
+        651 + i * 300,
+    )
+}
+
 fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
     while let Some(request) = connection.receive::<Request>()? {
         match request {
@@ -118,6 +134,18 @@ fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
                 })?;
                 thread::sleep(Duration::from_millis(30));
             },
+            Request::Search {
+                query,
+                source,
+                page,
+            } => {
+                let list = match (query.as_str(), page) {
+                    ("断网", _) => Response::Error("网络连接失败".into()),
+                    ("没有", _) | (_, 3..) => Response::Results(Vec::new()),
+                    _ => Response::Results((0..20).map(|i| found(source, page, i)).collect()),
+                };
+                connection.send(&list)?;
+            }
             Request::Describe { .. } => {
                 let details = Details {
                     quality: "AAC · 319 kbps".into(),
@@ -301,8 +329,62 @@ fn looks() {
 }
 
 #[test]
+fn listing_results() {
+    let mut t = Test::new("results", status());
+    t.click("搜索");
+    t.ui.type_text("影之刃零");
+    t.ui.key(Key::Enter);
+    t.run(400);
+    assert_eq!(t.requests().len(), 0, "只列出，不播放");
+    t.shot("results");
+    assert!(t.has("影之刃零 1-1"));
+    let row = t.ui.get(Role::Label, "影之刃零 1-1").rect();
+    t.ui.move_to((row.x + 10.0, row.y + 5.0));
+    t.run(200);
+    t.shot("results-hover");
+    t.click("视频信息");
+    assert!(t.has("影之刃零 1-1"));
+    t.click("关闭");
+    // 滚到底部会接着取下一页
+    for _ in 0..40 {
+        t.ui.scroll_at((row.x, row.y + 100.0), 0.0, 400.0);
+        t.run(40);
+    }
+    assert!(t.has("影之刃零 2-19"));
+    let last = t.ui.get(Role::Label, "影之刃零 2-19").rect();
+    t.ui.click_at((last.x + 10.0, last.y + 5.0));
+    t.run(300);
+    let sent = t.requests();
+    assert_eq!(sent.len(), 1);
+    let parts = ["play_results", "影之刃零", "\"index\":39"];
+    assert!(parts.iter().all(|p| sent[0].contains(p)), "{sent:?}");
+    // 再打开时结果还在
+    t.click("搜索");
+    t.ui.click(Role::RadioButton, "YouTube");
+    t.run(300);
+    t.shot("results-youtube");
+    t.click("随机播放");
+    t.sent(&["\"fm\"", "影之刃零"]);
+}
+
+#[test]
+fn results_can_be_empty_or_fail() {
+    for (query, text) in [("没有", "未找到相关内容"), ("断网", "网络连接失败")] {
+        let mut t = Test::new("no-results", status());
+        t.click("搜索");
+        t.ui.type_text(query);
+        t.ui.key(Key::Enter);
+        t.run(400);
+        assert!(t.has(text));
+        assert_eq!(t.ui.find(Role::Button, "重试").is_some(), query == "断网");
+    }
+}
+
+#[test]
 fn searching() {
-    let mut t = Test::new("search", status());
+    let mut direct = status();
+    direct.settings.show_results = false;
+    let mut t = Test::new("search", direct);
     t.click("搜索");
     t.shot("search");
     t.ui.type_text("周杰伦");
@@ -410,12 +492,17 @@ fn settings() {
     let mut t = Test::new("settings", status());
     open_menu(&mut t, "设置");
     t.shot("settings");
+    t.ui.click(Role::Switch, "仅搜索音乐分区");
+    t.run(300);
+    t.sent(&["\"music_only\":false"]);
     t.ui.click(Role::Switch, "YouTube");
     t.run(300);
     t.sent(&["\"youtube\":false", "\"bilibili\":true"]);
     t.ui.click(Role::Switch, "Bilibili");
     t.run(300);
     assert_eq!(t.requests().len(), 0, "不能关掉最后一个音源");
+    t.ui.scroll_at((200.0, 300.0), 0.0, 200.0);
+    t.run(200);
     t.ui.click(Role::RadioButton, "浅色");
     t.run(300);
     t.sent(&["\"appearance\":\"light\""]);
@@ -464,7 +551,10 @@ fn history() {
     t.shot("history");
     let top = |t: &Test, name| t.ui.get(Role::Label, name).rect().y;
     let first = top(&t, "Lofi Hip Hop · Late Night Rain");
-    assert!(first < top(&t, "红莲华 (THE FIRST TAKE)"), "先播放的在上面");
+    assert!(
+        first > top(&t, "红莲华 (THE FIRST TAKE)"),
+        "最近播放的在上面"
+    );
     let song = t.ui.get(Role::Label, "Lemon").rect();
     t.ui.move_to((song.x + 20.0, song.y + 10.0));
     t.run(200);

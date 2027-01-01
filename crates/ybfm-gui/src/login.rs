@@ -1,4 +1,4 @@
-//! 扫码登录页，以及各处的登录按钮。
+//! 登录页，以及各处的登录按钮。
 
 use cpui::{Align, Color, IconName, Painter, Rect, Tone, Ui};
 use qrcode::{EcLevel, QrCode};

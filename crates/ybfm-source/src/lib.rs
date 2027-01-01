@@ -18,6 +18,8 @@ pub struct Stream {
     pub headers: Vec<(String, String)>,
     pub quality: String,
     pub description: String,
+    /// 各集的标题，只有一集时为空。
+    pub parts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -38,10 +40,17 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// `music` 为只搜音乐分区，仅 Bilibili 支持。
     /// 搜索第 `page` 页（从 1 开始），顺序和网站给出的一致。页数超出时返回空列表。
-    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    pub fn search(
+        &self,
+        source: Source,
+        query: &str,
+        page: u32,
+        music: bool,
+    ) -> Result<Vec<Track>, Error> {
         match source {
-            Source::Bilibili => self.bilibili.search(query, page),
+            Source::Bilibili => self.bilibili.search(query, page, music),
             Source::Youtube => self.youtube.search(query, page),
         }
     }

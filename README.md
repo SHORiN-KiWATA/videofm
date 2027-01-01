@@ -1,6 +1,6 @@
 # YBFM
 
-Bilibili 和 YouTube 随机音乐播放器。没有播放列表，输入一个关键词即可持续播放。
+Bilibili 和 YouTube 音频播放器。可以按关键词随机播放音乐，也可以搜索后挑选小说、解说等视频只听声音。
 
 - 安装：`./install.sh`，需要 Rust、C++ 编译器和 ALSA；听 YouTube 还需要 yt-dlp
 - 打开界面：`ybfm gui`；命令行用法：`ybfm help`；给 AI Agent 的说明：`ybfm guide`

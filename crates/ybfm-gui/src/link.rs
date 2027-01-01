@@ -8,6 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cpui::Waker;
+use ybfm_core::Source;
+use ybfm_core::Track;
 use ybfm_core::protocol::{Details, Push, Request, Response, Status, TrackId};
 use ybfm_ipc::Connection;
 
@@ -20,6 +22,8 @@ const UNSEEN: u64 = 1000;
 
 pub enum Event {
     Details(TrackId, Result<Details, String>),
+    /// 第几次搜索、哪个音源、第几页的结果。
+    Results(u64, Source, u32, Result<Vec<Track>, String>),
     Error(String),
 }
 
@@ -165,24 +169,48 @@ impl Link {
         let _ = self.commands.send(request);
     }
 
-    /// 取简介可能要等网络，单独连接，不挡住别的操作。
-    pub fn describe(&self, track: TrackId) {
+    pub fn describe(&self, track: Track) {
+        let id = TrackId::from(&track);
+        self.ask(Request::Describe { track }, |response| {
+            let result = match response {
+                Ok(Response::Details(details)) => Ok(details),
+                Ok(Response::Error(e)) | Err(e) => Err(e),
+                Ok(_) => Err("后台返回了无效数据".into()),
+            };
+            Event::Details(id, result)
+        });
+    }
+
+    pub fn search(&self, serial: u64, query: String, source: Source, page: u32) {
+        let request = Request::Search {
+            query,
+            source,
+            page,
+        };
+        self.ask(request, move |response| {
+            let result = match response {
+                Ok(Response::Results(list)) => Ok(list),
+                Ok(Response::Error(e)) | Err(e) => Err(e),
+                Ok(_) => Err("后台返回了无效数据".into()),
+            };
+            Event::Results(serial, source, page, result)
+        });
+    }
+
+    /// 可能要等网络的请求，单独连接，不挡住别的操作。
+    fn ask(
+        &self,
+        request: Request,
+        event: impl FnOnce(Result<Response, String>) -> Event + Send + 'static,
+    ) {
         let (connect, sender, waker) = (
             self.connect.clone(),
             self.sender.clone(),
             self.waker.clone(),
         );
         thread::spawn(move || {
-            let request = Request::Describe {
-                track: track.clone(),
-            };
-            let result = match connect().and_then(|mut c| c.request(&request)) {
-                Ok(Response::Details(details)) => Ok(details),
-                Ok(Response::Error(e)) => Err(e),
-                Ok(Response::Ok(_)) => Err("后台返回了无效数据".into()),
-                Err(e) => Err(e.to_string()),
-            };
-            let _ = sender.send(Event::Details(track, result));
+            let response = connect().and_then(|mut c| c.request(&request));
+            let _ = sender.send(event(response.map_err(|e| e.to_string())));
             waker.wake();
         });
     }

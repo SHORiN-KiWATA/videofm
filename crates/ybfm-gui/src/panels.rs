@@ -231,11 +231,15 @@ impl Gui {
             .icon(IconName::Search)
             .autofocus();
         let input = input
-            .placeholder("关键词越多越准确，如：歌手 歌名 现场")
+            .placeholder("关键词越多，结果越准确")
             .aria_label("关键词")
             .w_fill();
         if input.submitted() {
             start = Some(self.query.clone());
+        }
+        if start.is_none() && self.found.is_open() && !self.query.trim().is_empty() {
+            self.results(ui);
+            return;
         }
         let searches = self.status().searches.clone();
         let mut forget = None;
@@ -294,7 +298,7 @@ impl Gui {
         }
         if let Some(query) = start {
             self.query.clone_from(&query);
-            self.start_fm(&query);
+            self.start_search(&query);
         }
     }
 
@@ -305,7 +309,7 @@ impl Gui {
         // 上次没取到的再取一次
         if !matches!(self.details.get(&id), Some(Ok(_))) {
             self.details.remove(&id);
-            self.link().describe(id);
+            self.link().describe(track.clone());
         }
         self.info = Some(track);
         self.open(Panel::Info);
@@ -384,7 +388,9 @@ impl Gui {
     // ---- 播放历史 ----
 
     fn history(&mut self, ui: &mut Ui<'_>) {
-        let played = self.status().played.clone();
+        // 最近播放的在最上面
+        let mut played = self.status().played.clone();
+        played.reverse();
         if played.is_empty() {
             ui.column().fill().pb(60).center().children(|ui| {
                 ui.text("暂无播放历史").font_medium();
@@ -396,15 +402,14 @@ impl Gui {
             .h(28)
             .px(12)
             .mb(6)
-            .justify_between()
+            .justify_end()
             .children(|ui| {
-                caption(ui, "最近播放的在最下方");
                 if ui.button("清空").ghost().small().clicked() {
                     self.send(Request::ClearHistory);
                 }
             });
         let list = ui.list(played.len()).estimated_row_height(54).fill();
-        let list = list.stick_to_end().row_key(|i| TrackId::from(&played[i]));
+        let list = list.row_key(|i| TrackId::from(&played[i]));
         list.show(|ui, i| self.history_row(ui, &played[i]));
     }
 
@@ -755,6 +760,18 @@ impl Gui {
                         });
                     }
                 });
+                section(ui, &look, "搜索", |ui, rows| {
+                    let tip = "关闭后，搜索时直接开始随机播放。";
+                    rows.setting(ui, "搜索时显示搜索结果", tip, |ui| {
+                        ui.switch(&mut s.show_results, "")
+                            .aria_label("搜索时显示搜索结果");
+                    });
+                    let tip = "关闭后，可以搜到小说、解说等内容。仅对 Bilibili 有效。";
+                    rows.setting(ui, "仅搜索音乐分区", tip, |ui| {
+                        ui.switch(&mut s.music_only, "")
+                            .aria_label("仅搜索音乐分区");
+                    });
+                });
                 section(ui, &look, "播放", |ui, rows| {
                     rows.setting(
                         ui,
@@ -918,7 +935,7 @@ impl Gui {
                 ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
                 ui.column().items_center().mt(14).gap(4).children(|ui| {
                     ui.text("YBFM").text_size(22).font_semibold();
-                    ui.text("Bilibili 和 YouTube 随机音乐播放器").muted();
+                    ui.text("Bilibili 和 YouTube 音频播放器").muted();
                 });
                 ui.column().w_fill().mt(24).children(|ui| {
                     card(ui, &look).children(|ui| {
@@ -980,7 +997,7 @@ fn chip(ui: &mut Ui<'_>, look: &Look, text: &str, active: bool) -> bool {
 }
 
 /// 两三个选项里选一个。
-fn segments<T: Copy + PartialEq, const N: usize>(
+pub(crate) fn segments<T: Copy + PartialEq, const N: usize>(
     ui: &mut Ui<'_>,
     look: &Look,
     label: &str,

@@ -8,13 +8,13 @@ pub const RECOMMEND: &str = "推荐";
 
 /// 没有关键词时从这些里随机挑一个去搜。
 const SEEDS: [&str; 8] = [
-    "华语流行",
+    "华语流行歌曲",
     "日系音乐",
-    "city pop",
-    "lofi",
-    "indie pop",
-    "欧美流行",
-    "民谣",
+    "city pop 音乐",
+    "lofi 音乐",
+    "indie pop 音乐",
+    "欧美流行歌曲",
+    "民谣歌曲",
     "电子音乐",
 ];
 
@@ -87,6 +87,7 @@ mod tests {
             title: i.to_string(),
             artist: String::new(),
             duration: 200,
+            part: 0,
             url: String::new(),
             cover_url: String::new(),
         })

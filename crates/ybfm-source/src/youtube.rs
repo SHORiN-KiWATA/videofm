@@ -159,6 +159,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
             .unwrap_or_default()
             .trim()
             .to_owned(),
+        parts: Vec::new(),
     })
 }
 
@@ -211,6 +212,7 @@ fn parse_track(item: &Value) -> Option<Track> {
             .unwrap_or_default()
             .to_owned(),
         // 直播、频道和播放列表没有时长，跳过
+        part: 0,
         duration: item["duration"].as_f64().filter(|d| *d >= 1.0)? as u32,
         url: format!("https://www.youtube.com/watch?v={id}"),
         cover_url: item["thumbnails"]

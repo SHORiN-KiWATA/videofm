@@ -8,6 +8,7 @@ mod login;
 mod look;
 mod panels;
 mod player;
+mod results;
 mod system;
 
 use std::collections::{HashMap, HashSet};
@@ -109,6 +110,7 @@ pub struct Gui {
 
     query: String,
     minutes: String,
+    found: results::Found,
     info: Option<Track>,
     details: HashMap<TrackId, Result<Details, String>>,
 
@@ -215,6 +217,7 @@ impl Gui {
             volume_open: false,
             query: String::new(),
             minutes: String::new(),
+            found: results::Found::default(),
             info: None,
             details: HashMap::new(),
             guide_login: false,
@@ -272,6 +275,9 @@ impl Gui {
             match event {
                 Event::Details(track, details) => {
                     self.details.insert(track, details);
+                }
+                Event::Results(serial, source, page, result) => {
+                    self.found.add(serial, source, page, result);
                 }
                 Event::Error(error) => {
                     self.settings_held = None;
@@ -372,6 +378,10 @@ impl Gui {
         change(&mut status.settings);
         if status.settings != before {
             let settings = status.settings.clone();
+            if settings.music_only != before.music_only {
+                // 已经列出的结果不再准确
+                self.found.close();
+            }
             self.settings_held = Some(ui.elapsed() + HOLD);
             self.send(Request::SetSettings { settings });
         }
@@ -389,7 +399,7 @@ impl Gui {
                 self.renaming = None;
                 self.hovered_row = None;
             }
-            Some(Panel::History) => self.hovered_row = None,
+            Some(Panel::History | Panel::Search) => self.hovered_row = None,
             Some(Panel::Login(_)) => {
                 self.qr = None;
                 self.send(Request::CancelLogin);
@@ -421,6 +431,7 @@ impl Gui {
     fn describe_mode(&self) -> String {
         match &self.status().mode {
             Mode::Fm { query } => format!("随机 FM：{query}"),
+            Mode::Results { query } => format!("搜索结果：{query}"),
             Mode::Favorites { group: Some(group) } => format!("收藏：{group}"),
             Mode::Favorites { group: None } => "全部收藏".into(),
         }

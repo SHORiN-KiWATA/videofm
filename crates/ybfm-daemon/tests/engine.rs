@@ -1,7 +1,7 @@
 //! 用假的音源和真实的播放器测试引擎，声音输出到空设备。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,14 +16,22 @@ use ybfm_source::{Error, Poll, Stream, Ticket};
 #[derive(Default)]
 struct Fake {
     searches: AtomicU32,
+    music: AtomicBool,
     polls: AtomicU32,
     login: Mutex<Option<String>>,
     browser: Mutex<Option<String>>,
 }
 
 impl Backend for Fake {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    fn search(
+        &self,
+        source: Source,
+        query: &str,
+        page: u32,
+        music: bool,
+    ) -> Result<Vec<Track>, Error> {
         self.searches.fetch_add(1, Ordering::Relaxed);
+        self.music.store(music, Ordering::Relaxed);
         match query {
             "断网" => return Err(Error("连不上".into())),
             "空" => return Ok(Vec::new()),
@@ -35,6 +43,7 @@ impl Backend for Fake {
             title: format!("{query} {i}"),
             artist: "测试".into(),
             duration: 1,
+            part: 0,
             url: String::new(),
             cover_url: String::new(),
         };
@@ -88,6 +97,10 @@ impl Backend for Fake {
             headers: Vec::new(),
             quality: "测试音质".into(),
             description: "简介".into(),
+            parts: match track.title.contains('集') {
+                true => vec!["上".into(), "中".into(), "下".into()],
+                false => Vec::new(),
+            },
         })
     }
 }
@@ -238,7 +251,7 @@ fn gives_up_after_repeated_failures() {
 #[test]
 fn explains_an_empty_or_failed_search() {
     let rig = Rig::new("none");
-    for (query, error) in [("空", "未找到相关音乐"), ("断网", "连不上")] {
+    for (query, error) in [("空", "未找到相关内容"), ("断网", "连不上")] {
         rig.fm(query);
         let status = rig.until("停下", |s| s.playback == Playback::Stopped);
         assert_eq!(status.error.as_deref(), Some(error));
@@ -368,7 +381,7 @@ fn rapid_requests_end_on_the_last_one() {
 fn details_are_available() {
     let rig = Rig::new("details");
     rig.fm("长");
-    let track = TrackId::from(&rig.playing());
+    let track = rig.playing();
     match rig.handle.request(Request::Describe { track }) {
         Response::Details(d) => assert_eq!(
             (d.quality.as_str(), d.description.as_str()),
@@ -522,4 +535,116 @@ fn uses_the_login_of_a_browser() {
         browser: None,
     };
     assert!(matches!(again.handle.request(bare), Response::Error(_)));
+}
+
+fn results(rig: &Rig, query: &str) -> Vec<Track> {
+    let request = Request::Search {
+        query: query.into(),
+        source: Source::Bilibili,
+        page: 1,
+    };
+    match rig.handle.request(request) {
+        Response::Results(list) => list,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn results_play_in_order() {
+    let rig = Rig::new("results");
+    rig.fm("长");
+    let before = rig.playing();
+    let tracks = results(&rig, "长曲");
+    assert_eq!(tracks.len(), 6);
+    let status = rig.ask(Request::Status);
+    assert!(status.track.unwrap().same(&before), "搜索不影响正在播放的");
+    assert_eq!(status.searches[0], "长曲");
+
+    rig.ask(Request::SetDisliked {
+        track: (&tracks[3]).into(),
+        on: true,
+    });
+    rig.ask(Request::PlayResults {
+        query: "长曲".into(),
+        tracks: tracks.clone(),
+        index: 2,
+    });
+    let at = |i: usize| {
+        let want = &tracks[i];
+        rig.until("播放", |s| {
+            s.playback == Playback::Playing && s.track.as_ref().is_some_and(|t| t.same(want))
+        });
+    };
+    at(2);
+    rig.ask(Request::Next);
+    at(4);
+    rig.ask(Request::Prev);
+    at(2);
+    rig.ask(Request::Next);
+    rig.ask(Request::Next);
+    at(5);
+    let end = rig.ask(Request::Next);
+    assert_eq!(end.playback, Playback::Paused, "放完就停");
+    assert_eq!(results(&rig, "长曲").len(), 5, "不感兴趣的不再列出");
+}
+
+#[test]
+fn plays_every_part() {
+    let rig = Rig::new("parts");
+    let tracks = results(&rig, "短集");
+    rig.ask(Request::PlayResults {
+        query: "短集".into(),
+        tracks: tracks.clone(),
+        index: 0,
+    });
+    rig.until("自动放到第三集", |s| {
+        s.part
+            .as_ref()
+            .is_some_and(|p| (p.number, p.count, p.title.as_str()) == (3, 3, "下"))
+    });
+    rig.until("接着放下一个视频", |s| {
+        s.track.as_ref().is_some_and(|t| t.same(&tracks[1]))
+    });
+
+    let tracks = results(&rig, "长集");
+    rig.ask(Request::PlayResults {
+        query: "长集".into(),
+        tracks,
+        index: 0,
+    });
+    let part = |n: u32| {
+        rig.until("集数", |s| {
+            s.playback == Playback::Playing && s.part.as_ref().is_some_and(|p| p.number == n)
+        })
+    };
+    part(1);
+    rig.ask(Request::Next);
+    let track = TrackId::from(&part(2).track.unwrap());
+    // 换去听别的，再从历史回来，接着上次那一集
+    rig.fm("长");
+    rig.playing();
+    rig.ask(Request::PlayHistory { track });
+    part(2);
+    rig.ask(Request::Next);
+    part(3);
+    // 随机 FM 不会困在一个视频里
+    rig.fm("长集");
+    let first = part(1).track.unwrap();
+    rig.ask(Request::Next);
+    assert!(!part(1).track.unwrap().same(&first));
+}
+
+#[test]
+fn can_search_outside_the_music_section() {
+    let rig = Rig::new("music");
+    results(&rig, "长");
+    assert!(
+        rig.backend.music.load(Ordering::Relaxed),
+        "默认只搜音乐分区"
+    );
+    let mut settings = rig.ask(Request::Status).settings;
+    settings.music_only = false;
+    rig.ask(Request::SetSettings { settings });
+    results(&rig, "长");
+    assert!(!rig.backend.music.load(Ordering::Relaxed));
 }

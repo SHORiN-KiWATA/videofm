@@ -1,10 +1,12 @@
 # ybfm 使用说明（给 AI Agent）
 
-ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列表：指定一个关键词后，会从网站返回的结果里持续随机播放，越靠前的越先播放。结果不够准时，多加几个关键词，例如 `ybfm fm 陈奕迅 十年 现场`。第一次执行命令时后台自动启动，命令结束后继续播放。
+ybfm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词随机播放（随机 FM，越靠前的结果越先播放），也可以搜索后指定播放小说、解说等任意视频的声音。结果不够准时，多加几个关键词，例如 `ybfm fm 陈奕迅 十年 现场`。第一次执行命令时后台自动启动，命令结束后继续播放。
 
 ## 常用
 
     ybfm fm 周杰伦        按关键词开始随机 FM，省略关键词则播放推荐
+    ybfm search 三体 有声书            列出搜索结果，行首是编号
+    ybfm search 三体 有声书 --play 3   从第 3 个结果开始按顺序播放；有多集的视频会逐集播放
     ybfm status           查看播放状态
     ybfm next             下一首（prev 上一首）
     ybfm pause            暂停（play 继续，toggle 切换）
@@ -14,7 +16,7 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
     ybfm timer 30         30 分钟后暂停，0 为取消
     ybfm info             当前视频的音质、链接和简介
     ybfm dislike          不感兴趣：换下一首，以后搜到也不再播放
-    ybfm played           播放历史，按播放先后排列；played play 3 播放第 3 首，played clear 清空
+    ybfm played           播放历史，最近的在最前；played play 3 播放第 3 首，played clear 清空
     ybfm history          查看搜索过的关键词，history clear 清空
     ybfm gui              打开界面（会一直占用终端，直到关窗）
     ybfm quit             停止播放并退出后台
@@ -37,6 +39,8 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
     ybfm set source bilibili       音源：bilibili、youtube 或 both
     ybfm set end pause             单曲播完后：loop 继续播放，pause 暂停
     ybfm set favs sequential       收藏播放：loop 循环，sequential 顺序
+    ybfm set results off           界面搜索时显示结果：on 显示，off 直接随机播放
+    ybfm set music off             Bilibili 搜索范围：on 仅音乐分区（默认），off 全站。找小说、解说等内容前先关掉
 
 ## 登录
 
@@ -48,7 +52,7 @@ ybfm 按关键词从 Bilibili 和 YouTube 随机播放音乐。没有播放列�
 
 ## 约定
 
-- `fm`、`next`、`prev`、`play`、`favs play` 会等到开始播放才返回，最多 30 秒。加 `--no-wait` 立即返回。
+- `fm`、`search --play`、`next`、`prev`、`play`、`favs play` 会等到开始播放才返回，最多 30 秒。加 `--no-wait` 立即返回。
 - 任何命令加 `--json` 输出 JSON，适合程序读取；时间单位是秒。
 - 退出码：0 成功，1 执行失败（原因在标准错误），2 命令有误。
 - 关键词以 `-` 开头时写在 `--` 后面：`ybfm fm -- -关键词`。

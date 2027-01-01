@@ -140,14 +140,14 @@ impl Bilibili {
         Ok(data["uname"].as_str().map(str::to_owned))
     }
 
-    /// 按相关度搜索音乐区。
-    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    /// 按相关度搜索，`music` 为只搜音乐区。
+    pub fn search(&self, query: &str, page: u32, music: bool) -> Result<Vec<Track>, Error> {
         let data = self.get(
             "/web-interface/search/type",
-            // tids=3 是音乐区
             &[
                 ("search_type", "video"),
-                ("tids", "3"),
+                // 3 是音乐区，0 是全站
+                ("tids", if music { "3" } else { "0" }),
                 ("keyword", query),
                 ("page", &page.to_string()),
                 ("page_size", "50"),
@@ -164,7 +164,10 @@ impl Bilibili {
 
     pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         let view = self.get("/web-interface/view", &[("bvid", &track.id)])?;
-        let cid = view["cid"]
+        let pages = view["pages"].as_array().map_or(&[][..], Vec::as_slice);
+        // 集数变少了就从第一集放
+        let page = pages.get(track.part as usize).unwrap_or(&view);
+        let cid = page["cid"]
             .as_u64()
             .ok_or_else(|| bad("该视频无法播放"))?
             .to_string();
@@ -182,6 +185,12 @@ impl Bilibili {
             ],
             quality,
             description: view["desc"].as_str().unwrap_or_default().trim().to_owned(),
+            parts: match pages {
+                [] | [_] => Vec::new(),
+                pages => (pages.iter())
+                    .map(|p| p["part"].as_str().unwrap_or_default().trim().to_owned())
+                    .collect(),
+            },
         })
     }
 }
@@ -233,6 +242,7 @@ fn parse_track(item: &Value) -> Option<Track> {
         source: Source::Bilibili,
         title: plain_text(item["title"].as_str()?),
         artist: plain_text(item["author"].as_str().unwrap_or_default()),
+        part: 0,
         duration: parse_duration(item["duration"].as_str()?)?,
         url: format!("https://www.bilibili.com/video/{id}"),
         cover_url: match cover.strip_prefix("//") {

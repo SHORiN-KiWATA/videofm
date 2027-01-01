@@ -17,12 +17,13 @@ use crate::service;
 
 const GUIDE: &str = include_str!("guide.md");
 const HELP: &str = "\
-ybfm：Bilibili 和 YouTube 随机音乐播放器
+ybfm：Bilibili 和 YouTube 音频播放器
 
 用法：ybfm <命令> [--json] [--no-wait]
 
   gui              打开界面
   fm [关键词]      开始随机 FM
+  search <关键词>  列出搜索结果；加 --play <编号> 从该结果开始播放
   status           查看播放状态
   play / pause / toggle / next / prev
   seek <位置>      90、1:30、+15、-15
@@ -114,6 +115,7 @@ pub fn run(args: Vec<String>) -> Outcome {
                 query: words.join(" "),
             })
         }
+        ("search", words) => cli.search(words),
         ("status", []) => cli.status(),
         ("play", []) => cli.play(Request::Play),
         ("next", []) => cli.play(Request::Next),
@@ -171,7 +173,9 @@ impl Cli {
         match connection.request(request)? {
             Response::Ok(status) => Ok(*status),
             Response::Error(e) => Err(Failure::Failed(e)),
-            Response::Details(_) => Err(Failure::Failed("后台返回了无效数据".into())),
+            Response::Details(_) | Response::Results(_) => {
+                Err(Failure::Failed("后台返回了无效数据".into()))
+            }
         }
     }
 
@@ -264,17 +268,76 @@ impl Cli {
         self.play(Request::SetDisliked { track, on: true })
     }
 
+    /// 列出各音源的第一页，或从其中一个开始播放。
+    fn search(&self, words: &[&str]) -> Outcome {
+        let (words, number) = match words {
+            [words @ .., "--play", number] | ["--play", number, words @ ..] => {
+                (words, Some(*number))
+            }
+            words => (words, None),
+        };
+        if words.is_empty() {
+            return usage("请输入关键词");
+        }
+        let query = words.join(" ");
+        let mut connection = service::connect(&self.paths)?;
+        let settings = self.ask(&mut connection, &Request::Status)?.settings;
+        let mut tracks = Vec::new();
+        for (source, on) in [
+            (Source::Bilibili, settings.bilibili),
+            (Source::Youtube, settings.youtube),
+        ] {
+            if !on {
+                continue;
+            }
+            let request = Request::Search {
+                query: query.clone(),
+                source,
+                page: 1,
+            };
+            match connection.request(&request)? {
+                Response::Results(list) => tracks.extend(list),
+                Response::Error(e) => eprintln!("{e}"),
+                _ => return Err(Failure::Failed("后台返回了无效数据".into())),
+            }
+        }
+        if let Some(number) = number {
+            let index = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
+            let Some(index) = index.filter(|i| *i < tracks.len()) else {
+                return usage("编号无效");
+            };
+            return self.play(Request::PlayResults {
+                query,
+                tracks,
+                index,
+            });
+        }
+        if self.json {
+            return self.print_json(&tracks);
+        }
+        if tracks.is_empty() {
+            return Err(Failure::Failed("未找到相关内容".into()));
+        }
+        let mut text = String::new();
+        for (i, t) in tracks.iter().enumerate() {
+            let (time, source) = (format_time(t.duration), t.source.label());
+            text += &format!("{:>3}  {}  {}  {source} {time}\n", i + 1, t.title, t.artist);
+        }
+        print(&text)
+    }
+
     fn played(&self) -> Outcome {
         let mut connection = service::connect(&self.paths)?;
         let status = self.ask(&mut connection, &Request::Status)?;
         if self.json {
-            return self.print_json(&status.played);
+            let newest_first: Vec<_> = status.played.iter().rev().collect();
+            return self.print_json(&newest_first);
         }
         if status.played.is_empty() {
             return print("暂无播放历史\n");
         }
         let mut text = String::new();
-        for (i, track) in status.played.iter().enumerate() {
+        for (i, track) in status.played.iter().rev().enumerate() {
             let mark = match status.disliked.contains(&track.into()) {
                 true => "（不感兴趣）",
                 false => "",
@@ -288,7 +351,7 @@ impl Cli {
     fn play_history(&self, number: &str) -> Outcome {
         let played = (self.ask(&mut service::connect(&self.paths)?, &Request::Status)?).played;
         let index = number.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
-        let Some(track) = index.and_then(|i| played.get(i)) else {
+        let Some(track) = index.and_then(|i| played.iter().rev().nth(i)) else {
             return usage("编号无效，请执行 ybfm played 查看");
         };
         self.play(Request::PlayHistory {
@@ -414,9 +477,13 @@ impl Cli {
             }),
             ["end", "loop"] => self.change(|s| s.end_behavior = EndBehavior::Loop),
             ["end", "pause"] => self.change(|s| s.end_behavior = EndBehavior::Pause),
+            ["music", "on"] => self.change(|s| s.music_only = true),
+            ["music", "off"] => self.change(|s| s.music_only = false),
+            ["results", "on"] => self.change(|s| s.show_results = true),
+            ["results", "off"] => self.change(|s| s.show_results = false),
             ["favs", "loop"] => self.change(|s| s.fav_mode = FavMode::Loop),
             ["favs", "sequential"] => self.change(|s| s.fav_mode = FavMode::Sequential),
-            _ => usage("设置名称或值无效，可用名称为 source、end 和 favs"),
+            _ => usage("设置名称或值无效，可用名称为 source、end、favs、results 和 music"),
         }
     }
 
@@ -439,9 +506,11 @@ impl Cli {
         } else {
             "sequential"
         };
+        let music = if s.music_only { "on" } else { "off" };
+        let results = if s.show_results { "on" } else { "off" };
         let muted = if s.muted { "（静音）" } else { "" };
         print(&format!(
-            "volume {}{muted}\nsource {source}\nend {end}\nfavs {favs}\n",
+            "volume {}{muted}\nsource {source}\nend {end}\nfavs {favs}\nresults {results}\nmusic {music}\n",
             s.volume
         ))
     }
@@ -453,12 +522,12 @@ impl Cli {
             return Err(Failure::Failed("当前没有播放歌曲".into()));
         };
         let request = Request::Describe {
-            track: TrackId::from(&track),
+            track: track.clone(),
         };
         let details = match connection.request(&request)? {
             Response::Details(details) => details,
             Response::Error(e) => return Err(Failure::Failed(e)),
-            Response::Ok(_) => return Err(Failure::Failed("后台返回了无效数据".into())),
+            _ => return Err(Failure::Failed("后台返回了无效数据".into())),
         };
         if self.json {
             return self.print_json(&json!({ "track": track, "details": details }));
@@ -559,6 +628,7 @@ fn describe(status: &Status) -> String {
     };
     let mode = match &status.mode {
         Mode::Fm { query } => format!("随机 FM：{query}"),
+        Mode::Results { query } => format!("搜索结果：{query}"),
         Mode::Favorites { group: Some(group) } => format!("收藏：{group}"),
         Mode::Favorites { group: None } => "全部收藏".into(),
     };

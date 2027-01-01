@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ybfm_core::protocol::{
-    Account, Details, Login, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId,
+    Account, Details, Login, LoginPhase, Mode, Part, Playback, Push, Request, Response, Status,
+    TrackId,
 };
 use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
 use ybfm_player::{Entry, Event, Output, Player};
@@ -36,7 +37,13 @@ const RESTART_AFTER: f64 = 4.0;
 
 /// 搜索和取得直链的一方。测试时换成假的。
 pub trait Backend: Send + Sync + 'static {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error>;
+    fn search(
+        &self,
+        source: Source,
+        query: &str,
+        page: u32,
+        music: bool,
+    ) -> Result<Vec<Track>, Error>;
     fn resolve(&self, track: &Track) -> Result<Stream, Error>;
     fn set_login(&self, cookie: Option<String>);
     fn login_start(&self) -> Result<Ticket, Error>;
@@ -48,8 +55,14 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 impl Backend for Sources {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
-        Sources::search(self, source, query, page)
+    fn search(
+        &self,
+        source: Source,
+        query: &str,
+        page: u32,
+        music: bool,
+    ) -> Result<Vec<Track>, Error> {
+        Sources::search(self, source, query, page, music)
     }
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         Sources::resolve(self, track)
@@ -119,6 +132,13 @@ impl Handle {
     }
 }
 
+/// 一个视频和它的第几集。
+type Episode = (TrackId, u32);
+
+fn episode(track: &Track) -> Episode {
+    (track.into(), track.part)
+}
+
 struct Ready {
     stream: Stream,
     at: Instant,
@@ -174,9 +194,15 @@ pub struct Engine {
     upcoming: Option<Track>,
     history: Vec<Track>,
 
-    streams: HashMap<TrackId, Ready>,
-    resolving: Vec<TrackId>,
+    streams: HashMap<Episode, Ready>,
+    /// 当前视频各集的标题，只有一集时为空。
+    parts: Vec<String>,
+    /// 从播放历史里挑的，放完一集接着放下一集。
+    picked: bool,
+    resolving: Vec<Episode>,
     details: HashMap<TrackId, Details>,
+    /// 正在按顺序播放的搜索结果，以及放到了第几个。
+    results: (Vec<Track>, usize),
     asked: Vec<(TrackId, Sender<Response>)>,
 
     timer: Option<(Instant, u32)>,
@@ -262,8 +288,11 @@ impl Engine {
             upcoming: None,
             history: Vec::new(),
             streams: HashMap::new(),
+            parts: Vec::new(),
+            picked: false,
             resolving: Vec::new(),
             details: HashMap::new(),
+            results: (Vec::new(), 0),
             asked: Vec::new(),
             timer: None,
             watchers: Vec::new(),
@@ -324,6 +353,14 @@ impl Engine {
     fn handle(&mut self, message: Message) {
         match message {
             Message::Request(Request::Describe { track }, reply) => self.describe(track, reply),
+            Message::Request(
+                Request::Search {
+                    query,
+                    source,
+                    page,
+                },
+                reply,
+            ) => self.list_results(query.trim(), source, page, reply),
             Message::Request(request, reply) => {
                 let response = match self.request(request) {
                     Ok(()) => Response::Ok(Box::new(self.status())),
@@ -364,8 +401,14 @@ impl Engine {
             Request::Status
             | Request::Watch { .. }
             | Request::Describe { .. }
+            | Request::Search { .. }
             | Request::Shutdown => {}
             Request::Fm { query } => self.start_fm(query.trim()),
+            Request::PlayResults {
+                query,
+                tracks,
+                index,
+            } => self.play_results(query, tracks, index)?,
             Request::PlayFavorites { group, track } => self.play_favorites(group, track)?,
             Request::Play => self.resume()?,
             Request::Pause => self.pause(),
@@ -417,18 +460,73 @@ impl Engine {
 
     // ---- 选歌 ----
 
+    fn remember_search(&mut self, query: &str) {
+        let others = self.searches.iter().filter(|s| *s != query);
+        let searches = std::iter::once(query.to_owned())
+            .chain(others.cloned())
+            .take(MAX_SEARCHES)
+            .collect();
+        // 历史没存上不影响播放
+        if let Err(e) = self.save_searches(searches) {
+            eprintln!("{e}");
+        }
+        self.dirty = true;
+    }
+
+    /// 只列出结果，不影响正在播放的。
+    fn list_results(&mut self, query: &str, source: Source, page: u32, reply: Sender<Response>) {
+        if query.is_empty() {
+            let _ = reply.send(Response::Error("请输入关键词".into()));
+            return;
+        }
+        if page <= 1 {
+            self.remember_search(query);
+        }
+        let (backend, query) = (self.backend.clone(), query.to_owned());
+        let disliked = self.disliked.clone();
+        let music = self.settings.music_only;
+        thread::spawn(move || {
+            let response = match backend.search(source, &query, page.max(1), music) {
+                Ok(mut list) => {
+                    list.retain(|t| !disliked.contains(&TrackId::from(t)));
+                    Response::Results(list)
+                }
+                Err(e) => Response::Error(e.0),
+            };
+            let _ = reply.send(response);
+        });
+    }
+
+    fn play_results(
+        &mut self,
+        query: String,
+        tracks: Vec<Track>,
+        index: usize,
+    ) -> Result<(), String> {
+        let track = tracks.get(index).cloned().ok_or("未找到该视频")?;
+        self.mode = Mode::Results { query };
+        self.results = (tracks, index);
+        self.want_next = false;
+        self.search += 1;
+        self.searching = 0;
+        self.upcoming = None;
+        self.failures = 0;
+        self.start(track, true);
+        Ok(())
+    }
+
+    /// 结果里的下一个，跳过不感兴趣的。
+    fn next_result(&self) -> Option<(usize, Track)> {
+        let (tracks, at) = &self.results;
+        let mut rest = tracks.iter().enumerate().skip(at + 1);
+        rest.find(|(_, t)| !self.disliked.contains(&TrackId::from(*t)))
+            .map(|(i, t)| (i, t.clone()))
+    }
+
     fn start_fm(&mut self, query: &str) {
         let query = if query.is_empty() { RECOMMEND } else { query };
         if query != RECOMMEND {
-            let others = self.searches.iter().filter(|s| *s != query);
-            let searches = std::iter::once(query.to_owned())
-                .chain(others.cloned())
-                .take(MAX_SEARCHES)
-                .collect();
-            // 历史没存上不影响播放
-            if let Err(e) = self.save_searches(searches) {
-                eprintln!("{e}");
-            }
+            self.remember_search(query);
         }
         self.mode = Mode::Fm {
             query: query.to_owned(),
@@ -459,16 +557,17 @@ impl Engine {
         };
         self.search += 1;
         self.found_any = false;
+        let music = self.settings.music_only;
         let sources = self.enabled_sources();
         self.searching = sources.len();
         for source in sources {
             let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
             let (words, search) = (words.clone(), self.search);
             thread::spawn(move || {
-                let mut result = backend.search(source, &words, page);
+                let mut result = backend.search(source, &words, page, music);
                 // 冷门的词没有那么多页
                 if page > 1 && matches!(&result, Ok(list) if list.is_empty()) {
-                    result = backend.search(source, &words, 1);
+                    result = backend.search(source, &words, 1, music);
                 }
                 let _ = outbox.send(Message::Found { search, result });
             });
@@ -509,7 +608,7 @@ impl Engine {
                 } else {
                     self.want_next = false;
                     self.playback = Playback::Stopped;
-                    self.error.get_or_insert_with(|| "未找到相关音乐".into());
+                    self.error.get_or_insert_with(|| "未找到相关内容".into());
                 }
             }
         } else if self.playback == Playback::Playing {
@@ -562,9 +661,20 @@ impl Engine {
             self.finish();
             return;
         }
+        if let Some(track) = self.other_part(1) {
+            self.start_part(track);
+            return;
+        }
         match &self.mode {
             Mode::Favorites { group } => match self.next_favorite(group.as_deref()) {
                 Some(track) => self.start(track, true),
+                None => self.finish(),
+            },
+            Mode::Results { .. } => match self.next_result() {
+                Some((index, track)) => {
+                    self.results.1 = index;
+                    self.start(track, true);
+                }
                 None => self.finish(),
             },
             Mode::Fm { .. } => match self.upcoming.take().or_else(|| self.pool.take()) {
@@ -579,6 +689,28 @@ impl Engine {
                 }
             },
         }
+    }
+
+    /// 前后的一集。随机 FM 和收藏只放选中的那一集，免得一直困在一个视频里。
+    fn other_part(&self, step: i32) -> Option<Track> {
+        if !self.picked && !matches!(self.mode, Mode::Results { .. }) {
+            return None;
+        }
+        let track = self.track.as_ref()?;
+        let part = track.part.checked_add_signed(step)?;
+        if part as usize >= self.parts.len() || self.disliked.contains(&track.into()) {
+            return None;
+        }
+        Some(Track {
+            part,
+            ..track.clone()
+        })
+    }
+
+    fn start_part(&mut self, track: Track) {
+        let picked = self.picked;
+        self.start(track, false);
+        self.picked = picked;
     }
 
     /// 停在这一首的末尾，再按播放会从头开始。
@@ -596,6 +728,10 @@ impl Engine {
             let _ = self.seek(0.0);
             return;
         }
+        if let Some(track) = self.other_part(-1) {
+            self.start_part(track);
+            return;
+        }
         if let Mode::Favorites { group } = &self.mode {
             let list = self.favorite_list(group.as_deref());
             let at = self
@@ -605,6 +741,16 @@ impl Engine {
             let before = at.filter(|i| *i > 0).unwrap_or(list.len());
             if let Some(track) = before.checked_sub(1).and_then(|i| list.get(i)) {
                 self.start(track.clone(), false);
+                return;
+            }
+        }
+        if matches!(self.mode, Mode::Results { .. }) {
+            let (tracks, at) = &self.results;
+            let before = tracks.iter().enumerate().take(*at).rev();
+            let mut before = before.filter(|(_, t)| !self.disliked.contains(&TrackId::from(*t)));
+            if let Some((index, track)) = before.next().map(|(i, t)| (i, t.clone())) {
+                self.results.1 = index;
+                self.start(track, false);
                 return;
             }
         }
@@ -620,8 +766,13 @@ impl Engine {
 
     /// 提前取好下一首的直链，切歌时不用等。
     fn prepare_next(&mut self) {
+        if let Some(track) = self.other_part(1) {
+            self.resolve(&track);
+            return;
+        }
         let next = match &self.mode {
             Mode::Favorites { group } => self.next_favorite(group.as_deref()),
+            Mode::Results { .. } => self.next_result().map(|(_, track)| track),
             Mode::Fm { .. } => {
                 if self.upcoming.is_none() {
                     self.upcoming = self.pool.take();
@@ -653,6 +804,10 @@ impl Engine {
         self.resume_at = 0.0;
         self.retried_at = None;
         self.duration = f64::from(track.duration);
+        if !self.track.as_ref().is_some_and(|t| t.same(&track)) {
+            self.parts.clear();
+        }
+        self.picked = false;
         self.track = Some(track);
         self.dirty = true;
         self.load();
@@ -663,7 +818,7 @@ impl Engine {
         let Some(track) = self.track.clone() else {
             return;
         };
-        let id = TrackId::from(&track);
+        let id = episode(&track);
         let fresh = self
             .streams
             .get(&id)
@@ -672,6 +827,7 @@ impl Engine {
             self.resolve(&track);
             return;
         };
+        self.parts.clone_from(&stream.parts);
         let at = std::mem::take(&mut self.resume_at);
         self.position = at;
         self.entry = Some(self.player.load(&stream.url, &stream.headers, at));
@@ -679,7 +835,7 @@ impl Engine {
     }
 
     fn resolve(&mut self, track: &Track) {
-        let id = TrackId::from(track);
+        let id = episode(track);
         let fresh = self
             .streams
             .get(&id)
@@ -697,7 +853,7 @@ impl Engine {
 
     fn resolved(&mut self, track: Track, result: Result<Stream, Error>) {
         let id = TrackId::from(&track);
-        self.resolving.retain(|r| *r != id);
+        self.resolving.retain(|r| *r != episode(&track));
         let response = match &result {
             Ok(stream) => {
                 let details = Details {
@@ -718,12 +874,15 @@ impl Engine {
         });
         let waiting = self.playback == Playback::Loading
             && self.entry.is_none()
-            && self.track.as_ref().is_some_and(|t| t.same(&track));
+            && self
+                .track
+                .as_ref()
+                .is_some_and(|t| episode(t) == episode(&track));
         match result {
             Ok(stream) => {
                 self.streams.retain(|_, r| r.at.elapsed() < STREAM_LIFETIME);
                 self.streams.insert(
-                    id,
+                    episode(&track),
                     Ready {
                         stream,
                         at: Instant::now(),
@@ -788,7 +947,7 @@ impl Engine {
         self.resume_at = self.position;
         self.playback = Playback::Loading;
         if let Some(track) = &self.track {
-            self.streams.remove(&TrackId::from(track));
+            self.streams.remove(&episode(track));
         }
         self.load();
     }
@@ -892,7 +1051,11 @@ impl Engine {
         let Some(track) = self.track.clone() else {
             return;
         };
-        if self.played.last().is_some_and(|t| t.same(&track)) {
+        if self
+            .played
+            .last()
+            .is_some_and(|t| episode(t) == episode(&track))
+        {
             return;
         }
         let mut played = self.played.clone();
@@ -917,6 +1080,7 @@ impl Engine {
         let track = track.cloned().ok_or("未找到该歌曲")?;
         self.failures = 0;
         self.start(track, true);
+        self.picked = true;
         Ok(())
     }
 
@@ -1053,7 +1217,7 @@ impl Engine {
     fn toggle_favorite(&mut self) -> Result<(), String> {
         let track = self.track.clone().ok_or("当前没有播放歌曲")?;
         let group = match &self.mode {
-            Mode::Fm { query } => query.clone(),
+            Mode::Fm { query } | Mode::Results { query } => query.clone(),
             Mode::Favorites { group } => group.clone().unwrap_or_else(|| "默认收藏".into()),
         };
         self.change_favorites(|favorites| {
@@ -1132,25 +1296,14 @@ impl Engine {
         Ok(())
     }
 
-    fn describe(&mut self, id: TrackId, reply: Sender<Response>) {
+    fn describe(&mut self, track: Track, reply: Sender<Response>) {
+        let id = TrackId::from(&track);
         if let Some(details) = self.details.get(&id) {
             let _ = reply.send(Response::Details(details.clone()));
             return;
         }
-        let known = self
-            .track
-            .iter()
-            .chain(self.favorites.iter().map(|f| &f.track))
-            .chain(&self.played);
-        match known.into_iter().find(|t| TrackId::from(*t) == id).cloned() {
-            Some(track) => {
-                self.asked.push((id, reply));
-                self.resolve(&track);
-            }
-            None => {
-                let _ = reply.send(Response::Error("未找到该歌曲".into()));
-            }
-        }
+        self.asked.push((id, reply));
+        self.resolve(&track);
     }
 
     // ---- 推送 ----
@@ -1165,6 +1318,13 @@ impl Engine {
                 .as_ref()
                 .is_some_and(|t| self.favorites.iter().any(|f| f.track.same(t))),
             track: self.track.clone(),
+            part: self.track.as_ref().and_then(|t| {
+                Some(Part {
+                    number: t.part + 1,
+                    count: self.parts.len() as u32,
+                    title: self.parts.get(t.part as usize)?.clone(),
+                })
+            }),
             position,
             duration: self.duration,
             favorites: self.favorites.clone(),

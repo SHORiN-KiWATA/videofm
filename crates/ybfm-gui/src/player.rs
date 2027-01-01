@@ -200,7 +200,14 @@ impl Gui {
                 "搜索关键词，或点击播放收听推荐".into(),
             ),
             (Some(t), _) if loading => (t.title.clone(), "正在加载…".into()),
-            (Some(t), _) => (t.title.clone(), t.artist.clone()),
+            (Some(t), _) => match &status.part {
+                Some(part) => {
+                    let (number, count) = (part.number, part.count);
+                    let about = format!("第 {number}/{count} 集 · {}", part.title);
+                    (t.title.clone(), about)
+                }
+                None => (t.title.clone(), t.artist.clone()),
+            },
         };
         let mode = self.describe_mode();
         ui.column().w(frame.width).mt(20).gap(2).children(|ui| {

@@ -67,12 +67,24 @@ pub enum Request {
     ForgetSearches {
         query: Option<String>,
     },
+    /// 搜索一个音源的第 `page` 页（从 1 开始），返回 [`Response::Results`]。
+    Search {
+        query: String,
+        source: Source,
+        page: u32,
+    },
+    /// 从搜索结果的第 `index` 个开始，按顺序往下播放。
+    PlayResults {
+        query: String,
+        tracks: Vec<Track>,
+        index: usize,
+    },
     /// 多少分钟后暂停，0 为取消。
     Timer {
         minutes: u32,
     },
     Describe {
-        track: TrackId,
+        track: Track,
     },
     Shutdown,
 }
@@ -97,6 +109,7 @@ impl From<&Track> for TrackId {
 pub enum Response {
     Ok(Box<Status>),
     Details(Details),
+    Results(Vec<Track>),
     Error(String),
 }
 
@@ -125,8 +138,25 @@ pub enum Playback {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Mode {
-    Fm { query: String },
-    Favorites { group: Option<String> },
+    Fm {
+        query: String,
+    },
+    Favorites {
+        group: Option<String>,
+    },
+    /// 按顺序播放搜索结果。
+    Results {
+        query: String,
+    },
+}
+
+/// 分集视频放到了哪一集。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Part {
+    /// 从 1 开始。
+    pub number: u32,
+    pub count: u32,
+    pub title: String,
 }
 
 /// 已登录的账号。
@@ -164,6 +194,9 @@ pub struct Status {
     pub playback: Playback,
     pub mode: Mode,
     pub track: Option<Track>,
+    /// 当前视频有多集时才有。
+    #[serde(default)]
+    pub part: Option<Part>,
     pub position: f64,
     pub duration: f64,
     /// 当前歌曲是否已收藏。

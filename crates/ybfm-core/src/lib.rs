@@ -30,6 +30,9 @@ pub struct Track {
     pub url: String,
     #[serde(default)]
     pub cover_url: String,
+    /// 分集视频的第几集，从 0 开始。
+    #[serde(default)]
+    pub part: u32,
 }
 
 impl Track {
@@ -86,6 +89,10 @@ pub struct Settings {
     pub end_behavior: EndBehavior,
     pub appearance: Appearance,
     pub show_cover: bool,
+    /// 搜索后先列出结果，关闭时直接随机播放。
+    pub show_results: bool,
+    /// 只搜 Bilibili 的音乐分区。YouTube 没有对应的分区。
+    pub music_only: bool,
     pub volume: u8,
     pub muted: bool,
 }
@@ -101,6 +108,8 @@ impl Default for Settings {
             end_behavior: EndBehavior::Loop,
             appearance: Appearance::System,
             show_cover: true,
+            show_results: true,
+            music_only: true,
             volume: 75,
             muted: false,
         }

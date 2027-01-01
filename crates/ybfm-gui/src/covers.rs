@@ -28,7 +28,7 @@ impl Size {
     fn width(self) -> u32 {
         match self {
             Size::Large => 712,
-            Size::Thumb => 128,
+            Size::Thumb => 160,
         }
     }
 }
@@ -111,6 +111,12 @@ impl Covers {
         None
     }
 
+    /// 换了一批搜索结果，之前的小图不再留在内存里。
+    pub fn forget_thumbs(&mut self) {
+        self.loaded
+            .retain(|(_, size), cover| *size != Size::Thumb || cover.is_none());
+    }
+
     /// 删掉不再收藏的封面。
     pub fn prune(&mut self, favorites: &[Favorite]) {
         let keep: HashSet<String> = favorites
@@ -160,7 +166,7 @@ fn file_name((id, size): &Key) -> String {
 fn address(track: &Track, size: Size) -> String {
     match (track.source, size) {
         (Source::Bilibili, Size::Large) => format!("{}@712w.jpg", track.cover_url),
-        (Source::Bilibili, Size::Thumb) => format!("{}@128w_72h_1c.jpg", track.cover_url),
+        (Source::Bilibili, Size::Thumb) => format!("{}@160w_90h_1c.jpg", track.cover_url),
         (Source::Youtube, Size::Large) => track.cover_url.clone(),
         (Source::Youtube, Size::Thumb) => {
             format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", track.id)
