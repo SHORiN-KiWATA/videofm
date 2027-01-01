@@ -1,66 +1,89 @@
-//! 频谱：在 mpv 里把声音分成若干频段，读每段的音量。声音本身不改动，只有多声道会并成立体声。
+//! 频谱：把一小段声音分成若干频段，算出每段的音量。
 
-use std::fmt::Write;
+use std::cell::RefCell;
+use std::f32::consts::TAU;
 
-use serde_json::Value;
+use realfft::RealFftPlanner;
 
 pub const BANDS: usize = 16;
-pub const LABEL: &str = "viz";
+/// 每次分析多少帧。
+pub const WINDOW: usize = 2048;
 
 const LOWEST: f32 = 60.0;
 const HIGHEST: f32 = 14000.0;
-/// 每段多少个采样，48 kHz 下约每秒 30 次。
-const WINDOW: u32 = 1600;
-/// 采样率低于这个值就装不下最高的频段，要先转换。
-const LOWEST_RATE: u64 = 32000;
 /// 低于这个音量算没有声音。
 const FLOOR_DB: f32 = -60.0;
 
-/// `rate` 是正在播放的声音的采样率，不知道时按常见的处理。
-pub fn filter(rate: Option<u64>) -> String {
-    let convert = if rate.is_some_and(|r| r < LOWEST_RATE) {
-        "aresample=48000,"
-    } else {
-        ""
-    };
-    let steps = BANDS - 2;
-    let splits: Vec<String> = (0..=steps)
-        .map(|i| {
-            format!(
-                "{:.0}",
-                LOWEST * (HIGHEST / LOWEST).powf(i as f32 / steps as f32)
-            )
-        })
-        .collect();
-    let pads = (0..BANDS).fold(String::new(), |mut s, i| {
-        let _ = write!(s, "[b{i}]");
-        s
-    });
-    format!(
-        "@{LABEL}:lavfi=[{convert}aformat=channel_layouts=stereo,asplit=2[o][s];\
-         [s]pan=mono|c0=0.5*c0+0.5*c1,acrossover=split={}:order=4th{pads};\
-         [o]{pads}amerge=inputs={},asetnsamples=n={WINDOW}:p=0,\
-         astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,\
-         pan=stereo|c0=c0|c1=c1]",
-        splits.join(" "),
-        BANDS + 1,
-    )
+thread_local! {
+    static PLANNER: RefCell<RealFftPlanner<f32>> = RefCell::new(RealFftPlanner::new());
 }
 
-/// 每个频段 0 到 1。还没有数据时返回 `None`。
-pub fn parse(metadata: &Value) -> Option<[f32; BANDS]> {
-    let mut levels = [0.0; BANDS];
-    for (i, level) in levels.iter_mut().enumerate() {
-        // 前两个声道是原声
-        let text = metadata
-            .get(format!("lavfi.astats.{}.RMS_level", i + 3))?
-            .as_str()?;
-        let db: f32 = text.parse().unwrap_or(f32::NEG_INFINITY);
-        *level = if db.is_nan() {
-            0.0
-        } else {
-            (1.0 - db / FLOOR_DB).clamp(0.0, 1.0)
-        };
+/// 首尾两段是低于 `LOWEST` 和高于 `HIGHEST` 的部分，中间按音高均分。
+fn band(hz: f32) -> usize {
+    if hz < LOWEST {
+        return 0;
     }
-    Some(levels)
+    let steps = (BANDS - 2) as f32;
+    let place = (hz / LOWEST).ln() / (HIGHEST / LOWEST).ln() * steps;
+    (1 + place as usize).min(BANDS - 1)
+}
+
+pub fn analyze(samples: &[f32], rate: u32) -> [f32; BANDS] {
+    let mut levels = [0.0; BANDS];
+    if samples.len() < WINDOW {
+        return levels;
+    }
+    let fft = PLANNER.with_borrow_mut(|p| p.plan_fft_forward(WINDOW));
+    let mut input = fft.make_input_vec();
+    for (i, (x, sample)) in input.iter_mut().zip(samples).enumerate() {
+        *x = sample * (0.5 - 0.5 * (TAU * i as f32 / WINDOW as f32).cos());
+    }
+    let mut output = fft.make_output_vec();
+    if fft.process(&mut input, &mut output).is_err() {
+        return levels;
+    }
+    for (i, value) in output.iter().enumerate().skip(1) {
+        let hz = i as f32 * rate as f32 / WINDOW as f32;
+        levels[band(hz)] += value.norm_sqr();
+    }
+    // 单边频谱要乘 2，窗函数的平均能量是 3/8
+    let scale = 2.0 / (0.375 * (WINDOW * WINDOW) as f32);
+    for level in &mut levels {
+        let db = 10.0 * (*level * scale).log10();
+        *level = (1.0 - db / FLOOR_DB).clamp(0.0, 1.0);
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(hz: f32, rate: u32) -> [f32; BANDS] {
+        let samples: Vec<f32> = (0..WINDOW)
+            .map(|i| 0.5 * (TAU * hz * i as f32 / rate as f32).sin())
+            .collect();
+        analyze(&samples, rate)
+    }
+
+    #[test]
+    fn peak_follows_the_pitch() {
+        for rate in [22050, 44100, 48000, 96000] {
+            for hz in [100.0, 1000.0, 8000.0] {
+                let levels = tone(hz, rate);
+                let peak = (0..BANDS)
+                    .max_by(|a, b| levels[*a].total_cmp(&levels[*b]))
+                    .unwrap();
+                assert_eq!(peak, band(hz), "{rate} {hz} {levels:?}");
+                // 0.5 的正弦波是 -9 dB
+                assert!((levels[peak] - 0.85).abs() < 0.02, "{levels:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn silence_is_empty() {
+        assert_eq!(analyze(&[0.0; WINDOW], 48000), [0.0; BANDS]);
+        assert_eq!(analyze(&[], 48000), [0.0; BANDS]);
+    }
 }
