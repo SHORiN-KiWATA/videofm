@@ -290,10 +290,7 @@ impl Cli {
     }
 
     fn quit(&self) -> Outcome {
-        service::migrate(&self.paths)?;
-        if let Ok(connection) = Connection::open(&self.paths.socket()) {
-            connection.quit()?;
-        }
+        service::quit(&self.paths)?;
         if self.json {
             print("{}\n")
         } else {

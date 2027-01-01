@@ -132,6 +132,16 @@ pub fn connect(paths: &Paths) -> io::Result<Connection> {
     Err(io::Error::other(format!("后台启动失败：{}", log.trim())))
 }
 
+/// 退出后台和窗口。等后台真正退出才返回，免得紧接着的命令连到它。
+pub fn quit(paths: &Paths) -> io::Result<()> {
+    migrate(paths)?;
+    if let Ok(connection) = Connection::open(&paths.socket()) {
+        connection.quit()?;
+        wait_for_exit(&paths.lock())?;
+    }
+    Ok(())
+}
+
 /// 软件原名 ybfm。把那时的设置、收藏、历史和登录搬过来，新目录已经存在时不动。
 pub fn migrate(paths: &Paths) -> io::Result<()> {
     let [config, data, runtime] = &paths.old;
