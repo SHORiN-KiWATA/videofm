@@ -517,7 +517,15 @@ impl Gui {
         }
         let bar = ui.row().w_fill().h(28).px(12).mb(6).justify_between();
         bar.children(|ui| {
-            caption(ui, "当前视频放完后依次播放");
+            let shuffle = self.status().settings.queue_shuffle;
+            let (icon, label) = match shuffle {
+                true => (IconName::Shuffle, "随机播放"),
+                false => (IconName::ArrowDown, "顺序播放"),
+            };
+            let button = ui.button(label).small().icon(icon);
+            if button.tooltip("切换播放顺序").clicked() {
+                self.change_settings(ui, |s| s.queue_shuffle = !shuffle);
+            }
             if ui.button("清空").ghost().small().clicked() {
                 self.send(Request::Dequeue { track: None });
             }

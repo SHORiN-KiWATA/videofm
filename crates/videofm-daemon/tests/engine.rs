@@ -840,6 +840,42 @@ fn queue_plays_next_then_goes_back() {
 }
 
 #[test]
+fn queue_can_shuffle() {
+    let rig = Rig::new("queue-shuffle");
+    let (list, extra) = (results(&rig, "长曲"), results(&rig, "长书"));
+    rig.ask(Request::PlayResults {
+        query: "长曲".into(),
+        tracks: list.clone(),
+        index: 0,
+    });
+    rig.playing();
+    let mut settings = rig.ask(Request::Status).settings;
+    settings.queue_shuffle = true;
+    rig.ask(Request::SetSettings { settings });
+    let wanted = extra[..6].to_vec();
+    let mut firsts = Vec::new();
+    for _ in 0..12 {
+        rig.ask(Request::Dequeue { track: None });
+        let tracks = wanted.clone();
+        let status = rig.ask(Request::Enqueue { tracks });
+        assert_eq!(status.queue, wanted, "显示的顺序不变");
+        rig.ask(Request::Next);
+        firsts.push(rig.playing().id);
+    }
+    assert!(firsts.iter().any(|id| *id != firsts[0]), "{firsts:?}");
+    let mut left = rig.ask(Request::Status).queue;
+    while !left.is_empty() {
+        rig.ask(Request::Next);
+        let now = rig.playing();
+        assert!(left.iter().any(|t| t.same(&now)), "每个只放一次");
+        left.retain(|t| !t.same(&now));
+        assert_eq!(rig.ask(Request::Status).queue, left);
+    }
+    rig.ask(Request::Next);
+    assert!(rig.playing().same(&list[1]), "放完接着原来的顺序");
+}
+
+#[test]
 fn queue_starts_when_nothing_is_playing() {
     let rig = Rig::new("queue-idle");
     let tracks = results(&rig, "长曲")[..1].to_vec();

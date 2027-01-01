@@ -87,6 +87,8 @@ pub struct Settings {
     pub youtube: bool,
     pub fav_mode: FavMode,
     pub fav_scope: FavScope,
+    /// 播放列表随机播放，关闭时按顺序。
+    pub queue_shuffle: bool,
     pub end_behavior: EndBehavior,
     pub appearance: Appearance,
     pub show_cover: bool,
@@ -113,6 +115,7 @@ impl Default for Settings {
             youtube: true,
             fav_mode: FavMode::Loop,
             fav_scope: FavScope::Group,
+            queue_shuffle: false,
             end_behavior: EndBehavior::Loop,
             appearance: Appearance::System,
             show_cover: true,

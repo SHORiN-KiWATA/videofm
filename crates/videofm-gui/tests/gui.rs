@@ -454,6 +454,9 @@ fn queueing_results() {
     with.queue = with.played.clone();
     let mut t = Test::new("queue", with);
     t.click("播放列表");
+    t.click("顺序播放");
+    t.sent(&["set_settings", "\"queue_shuffle\":true"]);
+    assert!(t.ui.find(Role::Button, "随机播放").is_some());
     t.shot("queue");
     let buttons = t.ui.all(Role::Button).into_iter();
     let remove = { buttons }.find(|b| b.name() == Some("移出播放列表"));

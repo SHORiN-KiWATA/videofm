@@ -187,6 +187,8 @@ pub struct Engine {
     disliked: Vec<Track>,
     /// 播放列表里还没放的。
     queue: Vec<Track>,
+    /// 随机播放时已经抽中的下一个，提前加载的就是它。
+    drawn: Option<TrackId>,
     /// 插播之前放的是哪一首，之后从它接着往下放。
     aside: Option<Track>,
     account: Option<Saved>,
@@ -305,6 +307,7 @@ impl Engine {
             played,
             disliked,
             queue: Vec::new(),
+            drawn: None,
             aside: None,
             account,
             browser,
@@ -774,8 +777,8 @@ impl Engine {
             self.start_part(track);
             return;
         }
-        if !self.queue.is_empty() {
-            let track = self.queue.remove(0);
+        if let Some(index) = self.next_queued() {
+            let track = self.queue.remove(index);
             self.start_aside(track);
             return;
         }
@@ -832,6 +835,21 @@ impl Engine {
         let aside = self.aside.take().or_else(|| self.track.clone());
         self.start(track, true);
         (self.picked, self.aside) = (true, aside);
+    }
+
+    /// 播放列表里接下来放哪一个。
+    fn next_queued(&mut self) -> Option<usize> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if !self.settings.queue_shuffle {
+            return Some(0);
+        }
+        let drawn = self.drawn.as_ref();
+        let drawn = drawn.and_then(|d| self.queue.iter().position(|t| TrackId::from(t) == *d));
+        let index = drawn.unwrap_or_else(|| fastrand::usize(..self.queue.len()));
+        self.drawn = Some(TrackId::from(&self.queue[index]));
+        Some(index)
     }
 
     fn enqueue(&mut self, tracks: Vec<Track>) {
@@ -909,7 +927,8 @@ impl Engine {
             self.resolve(&track);
             return;
         }
-        if let Some(track) = self.queue.first().cloned() {
+        if let Some(index) = self.next_queued() {
+            let track = self.queue[index].clone();
             self.resolve(&track);
             return;
         }
@@ -1670,7 +1689,14 @@ impl Engine {
         {
             video.set_sound(sound);
         }
+        let shuffle = self.settings.queue_shuffle != settings.queue_shuffle;
         self.settings = settings;
+        if shuffle {
+            self.drawn = None;
+            if self.playback == Playback::Playing {
+                self.prepare_next();
+            }
+        }
         if danmaku && let Some(video) = &mut self.video {
             video.show_comments(&self.settings.danmaku);
         }

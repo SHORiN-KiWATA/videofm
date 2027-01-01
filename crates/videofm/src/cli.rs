@@ -656,8 +656,10 @@ impl Cli {
             ["results", "off"] => self.change(&["results"], |s| s.show_results = false),
             ["favs", "loop"] => self.change(&["favs"], |s| s.fav_mode = FavMode::Loop),
             ["favs", "sequential"] => self.change(&["favs"], |s| s.fav_mode = FavMode::Sequential),
+            ["queue", "sequential"] => self.change(&["queue"], |s| s.queue_shuffle = false),
+            ["queue", "shuffle"] => self.change(&["queue"], |s| s.queue_shuffle = true),
             _ => usage(
-                "设置名称或值无效，可用名称为 source、end、favs、results、sort、music、watch 和 danmaku",
+                "设置名称或值无效，可用名称为 source、end、favs、queue、results、sort、music、watch 和 danmaku",
             ),
         }
     }
@@ -676,6 +678,14 @@ impl Cli {
             ("source", json!(source)),
             ("end", json!(s.end_behavior)),
             ("favs", json!(s.fav_mode)),
+            (
+                "queue",
+                json!(if s.queue_shuffle {
+                    "shuffle"
+                } else {
+                    "sequential"
+                }),
+            ),
             ("results", on(s.show_results)),
             ("sort", json!(s.sort)),
             ("music", on(s.music_only)),

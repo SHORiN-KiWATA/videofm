@@ -45,6 +45,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm set source bilibili       音源：bilibili、youtube 或 both
     videofm set end pause             单曲播完后：loop 继续播放，pause 暂停
     videofm set favs sequential       收藏播放：loop 循环，sequential 顺序
+    videofm set queue shuffle         播放列表：sequential 按顺序（默认），shuffle 随机
     videofm set results off           界面搜索时显示结果：on 显示，off 直接随机播放
     videofm set sort views            默认排序方式：recommended 推荐，views 播放量，newest 最新
     videofm set music off             Bilibili 搜索范围：on 仅音乐分区（默认），off 全站。找小说、解说等内容前先关掉
