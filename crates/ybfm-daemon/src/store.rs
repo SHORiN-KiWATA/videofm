@@ -1,0 +1,74 @@
+//! 收藏和设置的存取。
+
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Serialize, de::DeserializeOwned};
+use ybfm_core::{Favorite, Settings};
+
+pub struct Store {
+    settings: PathBuf,
+    favorites: PathBuf,
+}
+
+impl Store {
+    pub fn new(config_dir: &Path, data_dir: &Path) -> Self {
+        Self {
+            settings: config_dir.join("settings.json"),
+            favorites: data_dir.join("favorites.json"),
+        }
+    }
+
+    pub fn load(&self) -> io::Result<(Settings, Vec<Favorite>)> {
+        let settings = read(&self.settings)?.unwrap_or_default();
+        Ok((settings, read(&self.favorites)?.unwrap_or_default()))
+    }
+
+    pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        write(&self.settings, settings)
+    }
+
+    pub fn save_favorites(&self, favorites: &[Favorite]) -> io::Result<()> {
+        write(&self.favorites, favorites)
+    }
+}
+
+/// 读不懂的文件改名留底，免得随后被覆盖。其他读取错误直接报出来。
+fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) => {
+            let mut backup = path.with_extension("broken.json");
+            let mut n = 1;
+            while backup.exists() {
+                n += 1;
+                backup = path.with_extension(format!("broken{n}.json"));
+            }
+            fs::rename(path, &backup)?;
+            eprintln!(
+                "{} 无法识别（{e}），已改名为 {}",
+                path.display(),
+                backup.display()
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// 先写临时文件再改名，中途断电也不会丢掉旧内容。
+fn write<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let temp = path.with_extension("tmp");
+    let mut file = fs::File::create(&temp)?;
+    file.write_all(&serde_json::to_vec_pretty(value)?)?;
+    file.sync_all()?;
+    fs::rename(temp, path)
+}

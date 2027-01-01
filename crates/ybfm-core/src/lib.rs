@@ -1,5 +1,7 @@
 //! 各层共用的数据模型，不含任何平台或网络代码。
 
+pub mod protocol;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

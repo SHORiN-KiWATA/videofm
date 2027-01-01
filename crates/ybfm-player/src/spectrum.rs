@@ -1,4 +1,4 @@
-//! 频谱：在 mpv 里把声音分成若干频段，读每段的音量。主声道原样通过。
+//! 频谱：在 mpv 里把声音分成若干频段，读每段的音量。声音本身不改动，只有多声道会并成立体声。
 
 use std::fmt::Write;
 
@@ -11,10 +11,18 @@ const LOWEST: f32 = 60.0;
 const HIGHEST: f32 = 14000.0;
 /// 每段多少个采样，48 kHz 下约每秒 30 次。
 const WINDOW: u32 = 1600;
+/// 采样率低于这个值就装不下最高的频段，要先转换。
+const LOWEST_RATE: u64 = 32000;
 /// 低于这个音量算没有声音。
 const FLOOR_DB: f32 = -60.0;
 
-pub fn filter() -> String {
+/// `rate` 是正在播放的声音的采样率，不知道时按常见的处理。
+pub fn filter(rate: Option<u64>) -> String {
+    let convert = if rate.is_some_and(|r| r < LOWEST_RATE) {
+        "aresample=48000,"
+    } else {
+        ""
+    };
     let steps = BANDS - 2;
     let splits: Vec<String> = (0..=steps)
         .map(|i| {
@@ -29,7 +37,7 @@ pub fn filter() -> String {
         s
     });
     format!(
-        "@{LABEL}:lavfi=[aformat=channel_layouts=stereo,asplit=2[o][s];\
+        "@{LABEL}:lavfi=[{convert}aformat=channel_layouts=stereo,asplit=2[o][s];\
          [s]pan=mono|c0=0.5*c0+0.5*c1,acrossover=split={}:order=4th{pads};\
          [o]{pads}amerge=inputs={},asetnsamples=n={WINDOW}:p=0,\
          astats=metadata=1:reset=1:measure_perchannel=RMS_level:measure_overall=none,\

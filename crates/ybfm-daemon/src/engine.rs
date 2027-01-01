@@ -1,0 +1,946 @@
+//! 播放引擎。全部状态归一个线程所有，网络请求在别的线程做完再送回来。
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status, TrackId};
+use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
+use ybfm_player::{Entry, Event, Player};
+use ybfm_source::{Error, MAX_PAGE, Sources, Stream};
+
+use crate::Store;
+use crate::fm::{Pool, RECOMMEND, search_words};
+
+const FRAME: Duration = Duration::from_millis(33);
+const TICK: Duration = Duration::from_secs(1);
+/// 直链会过期，预先取得的超过这个时间就重新取。
+const STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
+/// 连续这么多首放不出来就停下。
+const MAX_FAILURES: u32 = 3;
+const MAX_HISTORY: usize = 50;
+const MAX_TIMER: u32 = 360;
+/// 播过几秒之后，「上一首」先回到开头。
+const RESTART_AFTER: f64 = 4.0;
+
+/// 搜索和取得直链的一方。测试时换成假的。
+pub trait Backend: Send + Sync + 'static {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error>;
+    fn resolve(&self, track: &Track) -> Result<Stream, Error>;
+}
+
+impl Backend for Sources {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+        Sources::search(self, source, query, page)
+    }
+    fn resolve(&self, track: &Track) -> Result<Stream, Error> {
+        Sources::resolve(self, track)
+    }
+}
+
+enum Message {
+    Request(Request, Sender<Response>),
+    Watch {
+        spectrum: bool,
+        sender: Sender<Push>,
+    },
+    Player(u64, Event),
+    Found {
+        search: u64,
+        result: Result<Vec<Track>, Error>,
+    },
+    Resolved {
+        track: Track,
+        result: Result<Stream, Error>,
+    },
+}
+
+/// 引擎的入口，可以随意复制给各个连接。
+#[derive(Clone)]
+pub struct Handle(Sender<Message>);
+
+impl Handle {
+    pub fn request(&self, request: Request) -> Response {
+        let (sender, reply) = channel();
+        let _ = self.0.send(Message::Request(request, sender));
+        reply
+            .recv()
+            .unwrap_or_else(|_| Response::Error("后台已经停止".into()))
+    }
+
+    /// 持续接收状态，丢掉接收端就停止。
+    pub fn watch(&self, spectrum: bool) -> Receiver<Push> {
+        let (sender, receiver) = channel();
+        let _ = self.0.send(Message::Watch { spectrum, sender });
+        receiver
+    }
+}
+
+struct Ready {
+    stream: Stream,
+    at: Instant,
+}
+
+struct Watcher {
+    spectrum: bool,
+    sender: Sender<Push>,
+}
+
+pub struct Engine {
+    backend: Arc<dyn Backend>,
+    store: Store,
+    player_args: Vec<String>,
+    inbox: Receiver<Message>,
+    outbox: Sender<Message>,
+
+    settings: Settings,
+    favorites: Vec<Favorite>,
+
+    player: Option<Player>,
+    player_id: u64,
+    entry: Option<Entry>,
+    spectrum_on: bool,
+
+    playback: Playback,
+    mode: Mode,
+    track: Option<Track>,
+    /// 出声之前要跳到的位置，重新取直链时用。
+    resume_at: f64,
+    position: f64,
+    duration: f64,
+    retried: bool,
+    failures: u32,
+    error: Option<String>,
+
+    pool: Pool,
+    search: u64,
+    searching: usize,
+    found_any: bool,
+    /// 搜到之后马上播放，而不是留着备用。
+    want_next: bool,
+    upcoming: Option<Track>,
+    history: Vec<Track>,
+
+    streams: HashMap<TrackId, Ready>,
+    resolving: Vec<TrackId>,
+    details: HashMap<TrackId, Details>,
+    asked: Vec<(TrackId, Sender<Response>)>,
+
+    timer: Option<(Instant, u32)>,
+    watchers: Vec<Watcher>,
+    dirty: bool,
+}
+
+impl Engine {
+    /// 读取存档并准备好引擎，随后调用 [`Engine::run`]。
+    pub fn new(
+        backend: Arc<dyn Backend>,
+        store: Store,
+        player_args: Vec<String>,
+    ) -> std::io::Result<(Self, Handle)> {
+        let (settings, favorites) = store.load()?;
+        let (outbox, inbox) = channel();
+        let handle = Handle(outbox.clone());
+        let engine = Self {
+            backend,
+            store,
+            player_args,
+            inbox,
+            outbox,
+            settings,
+            favorites,
+            player: None,
+            player_id: 0,
+            entry: None,
+            spectrum_on: false,
+            playback: Playback::Stopped,
+            mode: Mode::Fm {
+                query: RECOMMEND.into(),
+            },
+            track: None,
+            resume_at: 0.0,
+            position: 0.0,
+            duration: 0.0,
+            retried: false,
+            failures: 0,
+            error: None,
+            pool: Pool::default(),
+            search: 0,
+            searching: 0,
+            found_any: false,
+            want_next: false,
+            upcoming: None,
+            history: Vec::new(),
+            streams: HashMap::new(),
+            resolving: Vec::new(),
+            details: HashMap::new(),
+            asked: Vec::new(),
+            timer: None,
+            watchers: Vec::new(),
+            dirty: false,
+        };
+        Ok((engine, handle))
+    }
+
+    /// 一直运行到收到 `Shutdown`。
+    pub fn run(mut self) {
+        let mut ticked = Instant::now();
+        loop {
+            let message = match self.wait() {
+                Some(limit) => self.inbox.recv_timeout(limit),
+                None => self
+                    .inbox
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match message {
+                Ok(Message::Request(Request::Shutdown, reply)) => {
+                    drop(self.player.take());
+                    let _ = reply.send(Response::Ok(Box::new(self.status())));
+                    return;
+                }
+                Ok(message) => self.handle(message),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.check_timer();
+            self.update_spectrum();
+            if self.spectrum_on {
+                self.push_frame();
+            }
+            if ticked.elapsed() >= TICK && !self.watchers.is_empty() {
+                ticked = Instant::now();
+                self.dirty = true;
+            }
+            if std::mem::take(&mut self.dirty) {
+                self.push_status();
+            }
+        }
+    }
+
+    /// 最多等多久。没有人看、也没有定时的时候一直等，不占处理器。
+    fn wait(&self) -> Option<Duration> {
+        if self.spectrum_on {
+            return Some(FRAME);
+        }
+        let active = self.playback == Playback::Playing || self.timer.is_some();
+        if active && !self.watchers.is_empty() {
+            return Some(TICK);
+        }
+        self.timer
+            .map(|(end, _)| end.saturating_duration_since(Instant::now()))
+    }
+
+    fn handle(&mut self, message: Message) {
+        match message {
+            Message::Request(Request::Describe { track }, reply) => self.describe(track, reply),
+            Message::Request(request, reply) => {
+                let response = match self.request(request) {
+                    Ok(()) => Response::Ok(Box::new(self.status())),
+                    Err(e) => Response::Error(e),
+                };
+                self.dirty = true;
+                let _ = reply.send(response);
+            }
+            Message::Watch { spectrum, sender } => {
+                self.watchers.push(Watcher { spectrum, sender });
+                self.dirty = true;
+            }
+            Message::Player(id, event) if id == self.player_id => self.player_event(event),
+            Message::Player(..) => {}
+            Message::Found { search, result } if search == self.search => self.found(result),
+            Message::Found { .. } => {}
+            Message::Resolved { track, result } => self.resolved(track, result),
+        }
+    }
+
+    fn request(&mut self, request: Request) -> Result<(), String> {
+        match request {
+            Request::Status
+            | Request::Watch { .. }
+            | Request::Describe { .. }
+            | Request::Shutdown => {}
+            Request::Fm { query } => self.start_fm(query.trim()),
+            Request::PlayFavorites { group, track } => self.play_favorites(group, track)?,
+            Request::Play => self.resume()?,
+            Request::Pause => self.pause(),
+            Request::Toggle => match self.playback {
+                Playback::Playing | Playback::Loading => self.pause(),
+                _ => self.resume()?,
+            },
+            Request::Next => {
+                self.failures = 0;
+                self.advance(false);
+            }
+            Request::Prev => self.previous(),
+            Request::Seek { seconds } => self.seek(seconds)?,
+            Request::ToggleFavorite => self.toggle_favorite()?,
+            Request::RemoveFavorites { tracks } => {
+                self.change_favorites(|f| {
+                    f.retain(|f| !tracks.contains(&TrackId::from(&f.track)))
+                })?;
+            }
+            Request::RenameGroup { from, to } => self.rename_group(&from, to.trim())?,
+            Request::SetSettings { settings } => self.set_settings(settings)?,
+            Request::Timer { minutes } => {
+                if minutes > MAX_TIMER {
+                    return Err(format!("定时不能超过 {MAX_TIMER} 分钟"));
+                }
+                let length = Duration::from_secs(u64::from(minutes) * 60);
+                self.timer = (minutes > 0).then(|| (Instant::now() + length, minutes * 60));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- 选歌 ----
+
+    fn start_fm(&mut self, query: &str) {
+        let query = if query.is_empty() { RECOMMEND } else { query };
+        self.mode = Mode::Fm {
+            query: query.to_owned(),
+        };
+        self.pool = Pool::default();
+        self.upcoming = None;
+        self.failures = 0;
+        self.error = None;
+        self.halt();
+        self.playback = Playback::Loading;
+        self.want_next = true;
+        self.start_search();
+    }
+
+    fn start_search(&mut self) {
+        let Mode::Fm { query } = &self.mode else {
+            return;
+        };
+        let words = search_words(query).to_owned();
+        self.search += 1;
+        self.found_any = false;
+        let sources = self.enabled_sources();
+        self.searching = sources.len();
+        for source in sources {
+            let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
+            let (words, search) = (words.clone(), self.search);
+            thread::spawn(move || {
+                let page = fastrand::u32(1..=MAX_PAGE);
+                let mut result = backend.search(source, &words, page);
+                // 冷门的词没有那么多页
+                if page > 1 && matches!(&result, Ok(list) if list.is_empty()) {
+                    result = backend.search(source, &words, 1);
+                }
+                let _ = outbox.send(Message::Found { search, result });
+            });
+        }
+    }
+
+    fn enabled_sources(&self) -> Vec<Source> {
+        [
+            (Source::Bilibili, self.settings.bilibili),
+            (Source::Youtube, self.settings.youtube),
+        ]
+        .into_iter()
+        .filter_map(|(source, on)| on.then_some(source))
+        .collect()
+    }
+
+    fn found(&mut self, result: Result<Vec<Track>, Error>) {
+        self.searching -= 1;
+        match result {
+            Ok(list) => {
+                self.found_any |= !list.is_empty();
+                self.pool.add(list);
+            }
+            Err(e) => self.error = Some(e.0),
+        }
+        if self.want_next {
+            if let Some(track) = self.upcoming.take().or_else(|| self.pool.take()) {
+                self.want_next = false;
+                self.error = None;
+                self.start(track, true);
+            } else if self.searching == 0 {
+                if self.found_any {
+                    // 找到的都放过了，从头再来
+                    self.pool.forget();
+                    self.start_search();
+                } else {
+                    self.want_next = false;
+                    self.playback = Playback::Stopped;
+                    self.error
+                        .get_or_insert_with(|| "没有找到相关的音乐".into());
+                }
+            }
+        } else if self.playback == Playback::Playing {
+            self.prepare_next();
+        }
+        self.dirty = true;
+    }
+
+    fn play_favorites(&mut self, group: Option<String>, id: Option<TrackId>) -> Result<(), String> {
+        let list = self.favorite_list(group.as_deref());
+        let track = match &id {
+            Some(id) => list.into_iter().find(|t| TrackId::from(t) == *id),
+            None => list.into_iter().next(),
+        };
+        let track = track.ok_or("没有找到这项收藏")?;
+        self.mode = Mode::Favorites { group };
+        self.want_next = false;
+        self.search += 1;
+        self.upcoming = None;
+        self.failures = 0;
+        self.start(track, true);
+        Ok(())
+    }
+
+    fn favorite_list(&self, group: Option<&str>) -> Vec<Track> {
+        let list = self
+            .favorites
+            .iter()
+            .filter(|f| group.is_none_or(|g| f.group == g));
+        list.map(|f| f.track.clone()).collect()
+    }
+
+    /// 收藏模式下的下一首。`None` 表示放完了。
+    fn next_favorite(&self, group: Option<&str>) -> Option<Track> {
+        let list = self.favorite_list(group);
+        let at = self
+            .track
+            .as_ref()
+            .and_then(|t| list.iter().position(|f| f.same(t)));
+        let next = at.map_or(0, |i| i + 1);
+        match list.get(next) {
+            Some(track) => Some(track.clone()),
+            None if self.settings.fav_mode == FavMode::Loop => list.first().cloned(),
+            None => None,
+        }
+    }
+
+    fn advance(&mut self, ended: bool) {
+        if ended && self.settings.end_behavior == EndBehavior::Pause {
+            self.finish();
+            return;
+        }
+        match &self.mode {
+            Mode::Favorites { group } => match self.next_favorite(group.as_deref()) {
+                Some(track) => self.start(track, true),
+                None => self.finish(),
+            },
+            Mode::Fm { .. } => match self.upcoming.take().or_else(|| self.pool.take()) {
+                Some(track) => self.start(track, true),
+                None => {
+                    self.halt();
+                    self.playback = Playback::Loading;
+                    self.want_next = true;
+                    if self.searching == 0 {
+                        self.start_search();
+                    }
+                }
+            },
+        }
+    }
+
+    /// 停在这一首的末尾，再按播放会从头开始。
+    fn finish(&mut self) {
+        self.halt();
+        self.playback = Playback::Paused;
+        self.position = self.duration;
+        self.resume_at = 0.0;
+        self.dirty = true;
+    }
+
+    fn previous(&mut self) {
+        self.failures = 0;
+        if self.now() > RESTART_AFTER {
+            let _ = self.seek(0.0);
+            return;
+        }
+        if let Mode::Favorites { group } = &self.mode {
+            let list = self.favorite_list(group.as_deref());
+            let at = self
+                .track
+                .as_ref()
+                .and_then(|t| list.iter().position(|f| f.same(t)));
+            let before = at.filter(|i| *i > 0).unwrap_or(list.len());
+            if let Some(track) = before.checked_sub(1).and_then(|i| list.get(i)) {
+                self.start(track.clone(), false);
+                return;
+            }
+        }
+        if self.history.len() > 1 {
+            self.history.pop();
+            if let Some(track) = self.history.last().cloned() {
+                self.start(track, false);
+                return;
+            }
+        }
+        let _ = self.seek(0.0);
+    }
+
+    /// 提前取好下一首的直链，切歌时不用等。
+    fn prepare_next(&mut self) {
+        let next = match &self.mode {
+            Mode::Favorites { group } => self.next_favorite(group.as_deref()),
+            Mode::Fm { .. } => {
+                if self.upcoming.is_none() {
+                    self.upcoming = self.pool.take();
+                }
+                if self.pool.is_empty() && self.searching == 0 && self.upcoming.is_none() {
+                    self.start_search();
+                }
+                self.upcoming.clone()
+            }
+        };
+        if let Some(track) = next {
+            self.resolve(&track);
+        }
+    }
+
+    // ---- 播放 ----
+
+    fn start(&mut self, track: Track, remember: bool) {
+        self.halt();
+        if remember {
+            self.history.push(track.clone());
+            if self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+        self.playback = Playback::Loading;
+        self.want_next = false;
+        self.position = 0.0;
+        self.resume_at = 0.0;
+        self.retried = false;
+        self.duration = f64::from(track.duration);
+        self.track = Some(track);
+        self.dirty = true;
+        self.load();
+    }
+
+    /// 播放当前歌曲，直链还没有就先去取。
+    fn load(&mut self) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
+        let id = TrackId::from(&track);
+        let fresh = self
+            .streams
+            .get(&id)
+            .filter(|r| r.at.elapsed() < STREAM_LIFETIME);
+        let Some(stream) = fresh.map(|r| r.stream.clone()) else {
+            self.resolve(&track);
+            return;
+        };
+        let result = self
+            .player()
+            .and_then(|p| p.load(&stream.url, &stream.headers));
+        match result {
+            Ok(entry) => self.entry = Some(entry),
+            Err(e) => {
+                self.playback = Playback::Stopped;
+                self.error = Some(e.0);
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn resolve(&mut self, track: &Track) {
+        let id = TrackId::from(track);
+        let fresh = self
+            .streams
+            .get(&id)
+            .is_some_and(|r| r.at.elapsed() < STREAM_LIFETIME);
+        if fresh || self.resolving.contains(&id) {
+            return;
+        }
+        self.resolving.push(id);
+        let (backend, outbox, track) = (self.backend.clone(), self.outbox.clone(), track.clone());
+        thread::spawn(move || {
+            let result = backend.resolve(&track);
+            let _ = outbox.send(Message::Resolved { track, result });
+        });
+    }
+
+    fn resolved(&mut self, track: Track, result: Result<Stream, Error>) {
+        let id = TrackId::from(&track);
+        self.resolving.retain(|r| *r != id);
+        let response = match &result {
+            Ok(stream) => {
+                let details = Details {
+                    quality: stream.quality.clone(),
+                    description: stream.description.clone(),
+                };
+                self.details.insert(id.clone(), details.clone());
+                Response::Details(details)
+            }
+            Err(e) => Response::Error(e.0.clone()),
+        };
+        self.asked.retain(|(asked, reply)| {
+            let hit = *asked == id;
+            if hit {
+                let _ = reply.send(response.clone());
+            }
+            !hit
+        });
+        let waiting = self.playback == Playback::Loading
+            && self.entry.is_none()
+            && self.track.as_ref().is_some_and(|t| t.same(&track));
+        match result {
+            Ok(stream) => {
+                self.streams.retain(|_, r| r.at.elapsed() < STREAM_LIFETIME);
+                self.streams.insert(
+                    id,
+                    Ready {
+                        stream,
+                        at: Instant::now(),
+                    },
+                );
+                if waiting {
+                    self.load();
+                }
+            }
+            Err(e) if waiting => self.failed(e.0),
+            Err(_) => {
+                // 备用的这首放不了，换一首备用
+                if self.upcoming.as_ref().is_some_and(|t| t.same(&track)) {
+                    self.upcoming = None;
+                }
+            }
+        }
+    }
+
+    fn player(&mut self) -> Result<&Player, ybfm_player::Error> {
+        if self.player.is_none() {
+            let args: Vec<&str> = self.player_args.iter().map(String::as_str).collect();
+            let (player, events) = Player::spawn(&args)?;
+            self.player_id += 1;
+            self.spectrum_on = false;
+            let (id, outbox) = (self.player_id, self.outbox.clone());
+            thread::spawn(move || {
+                for event in events {
+                    if outbox.send(Message::Player(id, event)).is_err() {
+                        break;
+                    }
+                }
+            });
+            player.set_volume(self.settings.volume)?;
+            player.set_mute(self.settings.muted)?;
+            self.player = Some(player);
+        }
+        Ok(self.player.as_ref().expect("刚刚启动"))
+    }
+
+    fn player_event(&mut self, event: Event) {
+        self.dirty = true;
+        match event {
+            Event::Started => {
+                if self.entry.is_none() || self.playback != Playback::Loading {
+                    return;
+                }
+                let at = std::mem::take(&mut self.resume_at);
+                if let Some(player) = &self.player {
+                    if at > 0.0 {
+                        let _ = player.seek(at);
+                    }
+                    if let Some(duration) = player.duration() {
+                        self.duration = duration;
+                    }
+                }
+                self.position = at;
+                self.playback = Playback::Playing;
+                self.failures = 0;
+                self.error = None;
+                self.prepare_next();
+            }
+            Event::Finished(entry) if self.entry == Some(entry) => {
+                self.entry = None;
+                // 直链中途断开也会报告播完
+                if self.position + 15.0 < self.duration && !self.retried {
+                    self.reload();
+                } else {
+                    self.advance(true);
+                }
+            }
+            Event::Failed(entry, reason) if self.entry == Some(entry) => {
+                self.entry = None;
+                if self.retried {
+                    self.failed(reason)
+                } else {
+                    self.reload()
+                }
+            }
+            Event::Exited => {
+                self.player = None;
+                self.spectrum_on = false;
+                if self.entry.take().is_some() {
+                    self.resume_at = self.position;
+                    self.playback = Playback::Paused;
+                    self.error = Some("播放器意外退出".into());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 直链可能过期了，重新取一次，从断开的地方接着放。
+    fn reload(&mut self) {
+        self.retried = true;
+        self.resume_at = self.position;
+        self.playback = Playback::Loading;
+        if let Some(track) = &self.track {
+            self.streams.remove(&TrackId::from(track));
+        }
+        self.load();
+    }
+
+    fn failed(&mut self, reason: String) {
+        self.failures += 1;
+        if self.failures >= MAX_FAILURES
+            || matches!(self.mode, Mode::Favorites { .. }) && self.favorites.len() < 2
+        {
+            self.halt();
+            self.playback = Playback::Stopped;
+        } else {
+            self.advance(false);
+        }
+        self.error = Some(reason);
+        self.dirty = true;
+    }
+
+    /// 让播放器静下来，不改变当前歌曲。
+    fn halt(&mut self) {
+        if self.entry.take().is_some()
+            && let Some(player) = &self.player
+        {
+            let _ = player.stop();
+        }
+    }
+
+    /// 现在放到第几秒。
+    fn now(&mut self) -> f64 {
+        if self.playback == Playback::Playing
+            && let Some(position) = self.player.as_ref().and_then(Player::position)
+        {
+            self.position = position;
+        }
+        self.position
+    }
+
+    fn pause(&mut self) {
+        match self.playback {
+            Playback::Playing => {
+                self.now();
+                if let Some(player) = &self.player {
+                    let _ = player.set_pause(true);
+                }
+                self.playback = Playback::Paused;
+            }
+            Playback::Loading => {
+                self.halt();
+                self.want_next = false;
+                self.playback = Playback::Paused;
+            }
+            _ => {}
+        }
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        if matches!(self.playback, Playback::Playing | Playback::Loading) {
+            return Ok(());
+        }
+        if self.track.is_none() {
+            let Mode::Fm { query } = self.mode.clone() else {
+                return Ok(());
+            };
+            self.start_fm(&query);
+            return Ok(());
+        }
+        if self.entry.is_some()
+            && let Some(player) = &self.player
+        {
+            player.set_pause(false).map_err(|e| e.0)?;
+            self.playback = Playback::Playing;
+            return Ok(());
+        }
+        self.failures = 0;
+        self.retried = false;
+        self.error = None;
+        self.position = self.resume_at;
+        self.playback = Playback::Loading;
+        self.load();
+        Ok(())
+    }
+
+    fn seek(&mut self, seconds: f64) -> Result<(), String> {
+        if !seconds.is_finite() {
+            return Err("位置不正确".into());
+        }
+        let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
+        if self.entry.is_some() && self.playback != Playback::Loading {
+            if let Some(player) = &self.player {
+                player.seek(seconds).map_err(|e| e.0)?;
+            }
+        } else {
+            self.resume_at = seconds;
+        }
+        self.position = seconds;
+        Ok(())
+    }
+
+    fn check_timer(&mut self) {
+        if self.timer.is_some_and(|(end, _)| Instant::now() >= end) {
+            self.timer = None;
+            self.pause();
+            self.dirty = true;
+        }
+    }
+
+    // ---- 收藏和设置 ----
+
+    fn toggle_favorite(&mut self) -> Result<(), String> {
+        let track = self.track.clone().ok_or("还没有播放歌曲")?;
+        let group = match &self.mode {
+            Mode::Fm { query } => query.clone(),
+            Mode::Favorites { group } => group.clone().unwrap_or_else(|| "默认收藏".into()),
+        };
+        self.change_favorites(|favorites| {
+            let before = favorites.len();
+            favorites.retain(|f| !f.track.same(&track));
+            if favorites.len() == before {
+                favorites.insert(0, Favorite { group, track });
+            }
+        })
+    }
+
+    fn rename_group(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if to.is_empty() {
+            return Err("分组名称不能为空".into());
+        }
+        if !self.favorites.iter().any(|f| f.group == from) {
+            return Err("没有这个分组".into());
+        }
+        self.change_favorites(|favorites| {
+            for favorite in favorites.iter_mut().filter(|f| f.group == from) {
+                favorite.group = to.to_owned();
+            }
+        })?;
+        if let Mode::Favorites { group: Some(group) } = &mut self.mode
+            && group == from
+        {
+            *group = to.to_owned();
+        }
+        Ok(())
+    }
+
+    /// 存盘成功才算改成功。
+    fn change_favorites(&mut self, change: impl FnOnce(&mut Vec<Favorite>)) -> Result<(), String> {
+        let mut favorites = self.favorites.clone();
+        change(&mut favorites);
+        if favorites != self.favorites {
+            self.store
+                .save_favorites(&favorites)
+                .map_err(|e| format!("收藏保存失败：{e}"))?;
+            self.favorites = favorites;
+        }
+        Ok(())
+    }
+
+    fn set_settings(&mut self, mut settings: Settings) -> Result<(), String> {
+        if !settings.bilibili && !settings.youtube {
+            return Err("至少需要保留一个音源".into());
+        }
+        settings.volume = settings.volume.min(100);
+        if settings == self.settings {
+            return Ok(());
+        }
+        self.store
+            .save_settings(&settings)
+            .map_err(|e| format!("设置保存失败：{e}"))?;
+        self.settings = settings;
+        let sources = self.enabled_sources();
+        self.pool.retain(|t| sources.contains(&t.source));
+        self.upcoming = self.upcoming.take().filter(|t| sources.contains(&t.source));
+        if let Some(player) = &self.player {
+            player.set_volume(self.settings.volume).map_err(|e| e.0)?;
+            player.set_mute(self.settings.muted).map_err(|e| e.0)?;
+        }
+        Ok(())
+    }
+
+    fn describe(&mut self, id: TrackId, reply: Sender<Response>) {
+        if let Some(details) = self.details.get(&id) {
+            let _ = reply.send(Response::Details(details.clone()));
+            return;
+        }
+        let known = self
+            .track
+            .iter()
+            .chain(self.favorites.iter().map(|f| &f.track));
+        match known.into_iter().find(|t| TrackId::from(*t) == id).cloned() {
+            Some(track) => {
+                self.asked.push((id, reply));
+                self.resolve(&track);
+            }
+            None => {
+                let _ = reply.send(Response::Error("没有找到这首歌".into()));
+            }
+        }
+    }
+
+    // ---- 推送 ----
+
+    fn status(&mut self) -> Status {
+        let position = self.now();
+        Status {
+            playback: self.playback,
+            mode: self.mode.clone(),
+            favorite: self
+                .track
+                .as_ref()
+                .is_some_and(|t| self.favorites.iter().any(|f| f.track.same(t))),
+            track: self.track.clone(),
+            position,
+            duration: self.duration,
+            favorites: self.favorites.clone(),
+            settings: self.settings.clone(),
+            timer: self.timer.map(|(end, total)| {
+                let left = end.saturating_duration_since(Instant::now());
+                (left.as_secs_f64().ceil() as u32, total)
+            }),
+            error: self.error.clone(),
+        }
+    }
+
+    fn push_status(&mut self) {
+        if self.watchers.is_empty() {
+            return;
+        }
+        let status = Box::new(self.status());
+        self.watchers
+            .retain(|w| w.sender.send(Push::Status(status.clone())).is_ok());
+    }
+
+    /// 频谱只在有人看、而且正在播放时计算。
+    fn update_spectrum(&mut self) {
+        let want = self.playback == Playback::Playing && self.watchers.iter().any(|w| w.spectrum);
+        if want != self.spectrum_on
+            && let Some(player) = &self.player
+            && player.set_spectrum(want).is_ok()
+        {
+            self.spectrum_on = want;
+        }
+    }
+
+    fn push_frame(&mut self) {
+        let Some(levels) = self.player.as_ref().and_then(Player::spectrum) else {
+            return;
+        };
+        let frame = Push::Frame {
+            position: self.now(),
+            levels: levels.to_vec(),
+        };
+        self.watchers
+            .retain(|w| !w.spectrum || w.sender.send(frame.clone()).is_ok());
+    }
+}

@@ -90,6 +90,26 @@ fn spectrum_follows_the_pitch() {
 }
 
 #[test]
+fn spectrum_works_at_any_sample_rate() {
+    for rate in [8000, 22050, 44100, 96000] {
+        let (player, events) = start();
+        player
+            .load(
+                &format!("av://lavfi:sine=sample_rate={rate}:duration=10"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(next(&events), Event::Started);
+        player.set_spectrum(true).unwrap();
+        sleep(Duration::from_millis(500));
+        let levels = player
+            .spectrum()
+            .unwrap_or_else(|| panic!("{rate} Hz 没有频谱"));
+        assert!(levels.iter().any(|l| *l > 0.3), "{rate} Hz {levels:?}");
+    }
+}
+
+#[test]
 fn closes_quickly_and_reports_it() {
     let (player, events) = start();
     player.load(&tone(440, 30.0), &[]).unwrap();

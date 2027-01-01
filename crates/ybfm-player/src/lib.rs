@@ -165,11 +165,16 @@ impl Player {
             .as_f64()
     }
 
-    /// 打开或关闭频谱分析。分析要占处理器，没有人看时应当关上。
+    /// 打开或关闭频谱分析。要在出声之后打开，换歌后重新打开。分析要占处理器，没有人看时应当关上。
     pub fn set_spectrum(&self, on: bool) -> Result<(), Error> {
         let label = format!("@{}", spectrum::LABEL);
         self.command(if on {
-            json!(["af", "add", spectrum::filter()])
+            let rate = self.command(json!(["get_property", "audio-params/samplerate"]));
+            json!([
+                "af",
+                "add",
+                spectrum::filter(rate.ok().and_then(|r| r.as_u64()))
+            ])
         } else {
             json!(["af", "remove", label])
         })
