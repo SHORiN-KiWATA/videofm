@@ -117,8 +117,8 @@ impl Worker<'_> {
         };
         let kind = layout.kind;
         {
-            let (shared, task) = (self.shared.clone(), task.clone());
-            thread::spawn(move || download(&shared, turn, &client, &task.url, &layout, first));
+            let shared = self.shared.clone();
+            thread::spawn(move || download(&shared, turn, &client, &layout, first));
         }
         let mut decoder = Decoder::new(source, kind)?;
         // 从分段开头解码，丢掉目标位置之前的部分
@@ -149,12 +149,12 @@ impl Worker<'_> {
             return Ok((client.clone(), layout.clone()));
         }
         self.opened = None;
-        let client = Client::new(&task.headers);
+        let client = Client::new(&task.urls, &task.headers);
         {
-            let (shared, client, url) = (self.shared.clone(), client.clone(), task.url.clone());
+            let (shared, client) = (self.shared.clone(), client.clone());
             thread::spawn(move || {
                 let alive = || shared.lock().turn == turn;
-                let layout = Layout::open(&client, &url, alive).map(Arc::new);
+                let layout = Layout::open(&client, alive).map(Arc::new);
                 let mut state = shared.lock();
                 if state.turn == turn {
                     state.layout = Some(layout);
@@ -259,17 +259,18 @@ impl Worker<'_> {
 }
 
 /// 从第 `first` 段起依次下载，提前量够了就等一等。
-fn download(shared: &Shared, turn: u64, client: &Client, url: &str, layout: &Layout, first: usize) {
+fn download(shared: &Shared, turn: u64, client: &Client, layout: &Layout, first: usize) {
     let alive = || shared.lock().turn == turn;
     for part in &layout.parts[first..] {
-        let url = part.url.as_deref().unwrap_or(url);
-        let result = client.get(url, part.range.clone(), alive).and_then(|data| {
-            let whole = part
-                .range
-                .as_ref()
-                .is_none_or(|r| data.len() as u64 == r.end - r.start);
-            whole.then_some(data).ok_or("音频数据不完整".into())
-        });
+        let result = client
+            .get(part.url.as_deref(), part.range.clone(), alive)
+            .and_then(|data| {
+                let whole = part
+                    .range
+                    .as_ref()
+                    .is_none_or(|r| data.len() as u64 == r.end - r.start);
+                whole.then_some(data).ok_or("音频数据不完整".into())
+            });
         let mut state = shared.lock();
         if state.turn != turn {
             return;

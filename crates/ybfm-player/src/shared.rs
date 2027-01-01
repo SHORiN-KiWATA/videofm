@@ -11,7 +11,7 @@ pub const CHANNELS: usize = 2;
 
 pub struct Task {
     pub entry: Entry,
-    pub url: String,
+    pub urls: Vec<String>,
     pub headers: Vec<(String, String)>,
 }
 

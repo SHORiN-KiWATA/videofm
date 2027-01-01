@@ -13,7 +13,7 @@ use ybfm_core::protocol::{
     self, Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Part, Playback, Push,
     Request, Response, Status, TrackId,
 };
-use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
+use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Sort, Source, Track};
 use ybfm_player::{Entry, Event, Output, Player};
 use ybfm_source::{Comments, Error, MAX_PAGE, Poll, Progress, Sources, Stream, Ticket, Video};
 
@@ -47,6 +47,7 @@ pub trait Backend: Send + Sync + 'static {
         query: &str,
         page: u32,
         music: bool,
+        sort: Sort,
     ) -> Result<Vec<Track>, Error>;
     fn resolve(&self, track: &Track) -> Result<Stream, Error>;
     fn set_login(&self, cookie: Option<String>);
@@ -68,8 +69,9 @@ impl Backend for Sources {
         query: &str,
         page: u32,
         music: bool,
+        sort: Sort,
     ) -> Result<Vec<Track>, Error> {
-        Sources::search(self, source, query, page, music)
+        Sources::search(self, source, query, page, music, sort)
     }
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         Sources::resolve(self, track)
@@ -182,7 +184,11 @@ pub struct Engine {
     searches: Vec<String>,
     /// 这一轮实际拿去搜索的词。
     played: Vec<Track>,
-    disliked: Vec<TrackId>,
+    disliked: Vec<Track>,
+    /// 播放列表里还没放的。
+    queue: Vec<Track>,
+    /// 插播之前放的是哪一首，之后从它接着往下放。
+    aside: Option<Track>,
     account: Option<Saved>,
     /// 用哪个浏览器里的 YouTube 登录。
     browser: Option<String>,
@@ -250,7 +256,13 @@ impl Engine {
         let searches = store.load_searches()?;
         let (outbox, inbox) = channel();
         let handle = Handle(outbox.clone());
-        let (played, disliked) = (store.load_played()?, store.load_disliked()?);
+        let (played, mut disliked) = (store.load_played()?, store.load_disliked()?);
+        for track in disliked.iter_mut().filter(|t| t.title.is_empty()) {
+            match played.iter().find(|t| t.same(track)) {
+                Some(known) => track.clone_from(known),
+                None => track.title.clone_from(&track.id),
+            }
+        }
         let account = store.load_account()?;
         if let Some(Saved { cookie, .. }) = account.clone() {
             backend.set_login(Some(cookie.clone()));
@@ -292,6 +304,8 @@ impl Engine {
             searches,
             played,
             disliked,
+            queue: Vec::new(),
+            aside: None,
             account,
             browser,
             login: None,
@@ -396,9 +410,13 @@ impl Engine {
                     query,
                     source,
                     page,
+                    sort,
                 },
                 reply,
-            ) => self.list_results(query.trim(), source, page, reply),
+            ) => {
+                let sort = sort.unwrap_or(self.settings.sort);
+                self.list_results(query.trim(), (source, page, sort), reply);
+            }
             Message::Request(request, reply) => {
                 let response = match self.request(request) {
                     Ok(()) => Response::Ok(Box::new(self.status())),
@@ -477,6 +495,24 @@ impl Engine {
             Request::Seek { seconds } => self.seek(seconds)?,
             Request::PlayHistory { track } => self.play_history(&track)?,
             Request::ClearHistory => self.save_played(Vec::new())?,
+            Request::AddFavorite { track, group } => {
+                self.change_favorites(|favorites| {
+                    if !favorites.iter().any(|f| f.track.same(&track)) {
+                        favorites.insert(0, Favorite { group, track });
+                    }
+                })?;
+            }
+            Request::Enqueue { tracks } => self.enqueue(tracks),
+            Request::PlayQueued { track } => {
+                let at = self.queue.iter().position(|t| TrackId::from(t) == track);
+                let track = self.queue.remove(at.ok_or("未找到该视频")?);
+                self.failures = 0;
+                self.start_aside(track);
+            }
+            Request::Dequeue { track: Some(track) } => {
+                self.queue.retain(|t| TrackId::from(t) != track);
+            }
+            Request::Dequeue { track: None } => self.queue.clear(),
             Request::SetDisliked { track, on } => self.set_disliked(track, on)?,
             Request::Login { source, browser } => self.start_login(source, browser)?,
             Request::CancelLogin => self.login = None,
@@ -540,7 +576,12 @@ impl Engine {
     }
 
     /// 只列出结果，不影响正在播放的。
-    fn list_results(&mut self, query: &str, source: Source, page: u32, reply: Sender<Response>) {
+    fn list_results(
+        &mut self,
+        query: &str,
+        (source, page, sort): (Source, u32, Sort),
+        reply: Sender<Response>,
+    ) {
         if query.is_empty() {
             let _ = reply.send(Response::Error("请输入关键词".into()));
             return;
@@ -552,9 +593,9 @@ impl Engine {
         let disliked = self.disliked.clone();
         let music = self.settings.music_only;
         thread::spawn(move || {
-            let response = match backend.search(source, &query, page.max(1), music) {
+            let response = match backend.search(source, &query, page.max(1), music, sort) {
                 Ok(mut list) => {
-                    list.retain(|t| !disliked.contains(&TrackId::from(t)));
+                    list.retain(|t| !disliked.iter().any(|d| d.same(t)));
                     Response::Results(list)
                 }
                 Err(e) => Response::Error(e.0),
@@ -585,7 +626,7 @@ impl Engine {
     fn next_result(&self) -> Option<(usize, Track)> {
         let (tracks, at) = &self.results;
         let mut rest = tracks.iter().enumerate().skip(at + 1);
-        rest.find(|(_, t)| !self.disliked.contains(&TrackId::from(*t)))
+        rest.find(|(_, t)| !self.dislikes(t))
             .map(|(i, t)| (i, t.clone()))
     }
 
@@ -624,16 +665,20 @@ impl Engine {
         self.search += 1;
         self.found_any = false;
         let music = self.settings.music_only;
+        let sort = match query == RECOMMEND {
+            true => Sort::Recommended,
+            false => self.settings.sort,
+        };
         let sources = self.enabled_sources();
         self.searching = sources.len();
         for source in sources {
             let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
             let (words, search) = (words.clone(), self.search);
             thread::spawn(move || {
-                let mut result = backend.search(source, &words, page, music);
+                let mut result = backend.search(source, &words, page, music, sort);
                 // 冷门的词没有那么多页
                 if page > 1 && matches!(&result, Ok(list) if list.is_empty()) {
-                    result = backend.search(source, &words, 1, music);
+                    result = backend.search(source, &words, 1, music, sort);
                 }
                 let _ = outbox.send(Message::Found { search, result });
             });
@@ -657,7 +702,7 @@ impl Engine {
                 self.found_any |= !list.is_empty();
                 self.pool.add(list);
                 let disliked = &self.disliked;
-                self.pool.retain(|t| !disliked.contains(&TrackId::from(t)));
+                self.pool.retain(|t| !disliked.iter().any(|d| d.same(t)));
             }
             Err(e) => self.error = Some(e.0),
         }
@@ -710,9 +755,7 @@ impl Engine {
     /// 收藏模式下的下一首。`None` 表示放完了。
     fn next_favorite(&self, group: Option<&str>) -> Option<Track> {
         let list = self.favorite_list(group);
-        let at = self
-            .track
-            .as_ref()
+        let at = (self.aside.as_ref().or(self.track.as_ref()))
             .and_then(|t| list.iter().position(|f| f.same(t)));
         let next = at.map_or(0, |i| i + 1);
         match list.get(next) {
@@ -729,6 +772,11 @@ impl Engine {
         }
         if let Some(track) = self.other_part(1) {
             self.start_part(track);
+            return;
+        }
+        if !self.queue.is_empty() {
+            let track = self.queue.remove(0);
+            self.start_aside(track);
             return;
         }
         match &self.mode {
@@ -764,7 +812,7 @@ impl Engine {
         }
         let track = self.track.as_ref()?;
         let part = track.part.checked_add_signed(step)?;
-        if part as usize >= self.parts.len() || self.disliked.contains(&track.into()) {
+        if part as usize >= self.parts.len() || self.dislikes(track) {
             return None;
         }
         Some(Track {
@@ -774,9 +822,30 @@ impl Engine {
     }
 
     fn start_part(&mut self, track: Track) {
-        let picked = self.picked;
+        let (picked, aside) = (self.picked, self.aside.take());
         self.start(track, false);
-        self.picked = picked;
+        (self.picked, self.aside) = (picked, aside);
+    }
+
+    /// 插播一首，放完后继续原来的随机 FM、收藏或搜索结果。
+    fn start_aside(&mut self, track: Track) {
+        let aside = self.aside.take().or_else(|| self.track.clone());
+        self.start(track, true);
+        (self.picked, self.aside) = (true, aside);
+    }
+
+    fn enqueue(&mut self, tracks: Vec<Track>) {
+        for track in tracks {
+            if !self.queue.iter().any(|t| t.same(&track)) {
+                self.queue.push(track);
+            }
+        }
+        if self.track.is_none() && self.playback == Playback::Stopped {
+            self.failures = 0;
+            self.advance(false);
+        } else if self.playback == Playback::Playing {
+            self.prepare_next();
+        }
     }
 
     /// 停在这一首的末尾，再按播放会从头开始。
@@ -798,6 +867,10 @@ impl Engine {
             self.start_part(track);
             return;
         }
+        if let Some(track) = self.aside.take() {
+            self.start(track, false);
+            return;
+        }
         if let Mode::Favorites { group } = &self.mode {
             let list = self.favorite_list(group.as_deref());
             let at = self
@@ -813,7 +886,7 @@ impl Engine {
         if matches!(self.mode, Mode::Results { .. }) {
             let (tracks, at) = &self.results;
             let before = tracks.iter().enumerate().take(*at).rev();
-            let mut before = before.filter(|(_, t)| !self.disliked.contains(&TrackId::from(*t)));
+            let mut before = before.filter(|(_, t)| !self.dislikes(t));
             if let Some((index, track)) = before.next().map(|(i, t)| (i, t.clone())) {
                 self.results.1 = index;
                 self.start(track, false);
@@ -833,6 +906,10 @@ impl Engine {
     /// 提前取好下一首的直链，切歌时不用等。
     fn prepare_next(&mut self) {
         if let Some(track) = self.other_part(1) {
+            self.resolve(&track);
+            return;
+        }
+        if let Some(track) = self.queue.first().cloned() {
             self.resolve(&track);
             return;
         }
@@ -874,6 +951,7 @@ impl Engine {
             self.parts.clear();
         }
         self.picked = false;
+        self.aside = None;
         self.track = Some(track);
         self.dirty = true;
         self.load();
@@ -896,7 +974,7 @@ impl Engine {
         self.parts.clone_from(&stream.parts);
         let at = std::mem::take(&mut self.resume_at);
         self.position = at;
-        self.entry = Some(self.player.load(&stream.url, &stream.headers, at));
+        self.entry = Some(self.player.load(&stream.urls, &stream.headers, at));
         self.dirty = true;
     }
 
@@ -924,6 +1002,7 @@ impl Engine {
             Ok(stream) => {
                 let details = Details {
                     quality: stream.quality.clone(),
+                    views: stream.views,
                     description: stream.description.clone(),
                 };
                 self.details.insert(id.clone(), details.clone());
@@ -1088,6 +1167,12 @@ impl Engine {
         if matches!(self.playback, Playback::Playing | Playback::Loading) {
             return Ok(());
         }
+        let ended = self.entry.is_none() && self.position >= self.duration;
+        if ended && !self.queue.is_empty() {
+            self.failures = 0;
+            self.advance(false);
+            return Ok(());
+        }
         if self.track.is_none() {
             let Mode::Fm { query } = self.mode.clone() else {
                 return Ok(());
@@ -1168,16 +1253,20 @@ impl Engine {
         let track = self.played.iter().find(|t| TrackId::from(*t) == *id);
         let track = track.cloned().ok_or("未找到该歌曲")?;
         self.failures = 0;
-        self.start(track, true);
-        self.picked = true;
+        self.start_aside(track);
         Ok(())
     }
 
-    fn set_disliked(&mut self, id: TrackId, on: bool) -> Result<(), String> {
+    fn dislikes(&self, track: &Track) -> bool {
+        self.disliked.iter().any(|d| d.same(track))
+    }
+
+    fn set_disliked(&mut self, track: Track, on: bool) -> Result<(), String> {
+        let id = TrackId::from(&track);
         let mut disliked = self.disliked.clone();
-        disliked.retain(|d| *d != id);
+        disliked.retain(|d| !d.same(&track));
         if on {
-            disliked.push(id.clone());
+            disliked.push(track);
         }
         (self.store.save_disliked(&disliked)).map_err(|e| format!("保存失败：{e}"))?;
         self.disliked = disliked;
@@ -1186,6 +1275,8 @@ impl Engine {
         }
         let wanted = |t: &Track| TrackId::from(t) != id;
         self.pool.retain(wanted);
+        self.queue.retain(wanted);
+        self.aside = self.aside.take().filter(wanted);
         self.upcoming = self.upcoming.take().filter(wanted);
         self.history.retain(wanted);
         let current = self.track.as_ref().is_some_and(|t| !wanted(t));
@@ -1330,11 +1421,16 @@ impl Engine {
         self.serial += 1;
         let serial = self.serial;
         self.video = Some(Watching::new(serial, start, display));
+        self.find_video(serial, track, true);
+        Ok(())
+    }
+
+    fn find_video(&self, serial: u64, track: Track, comments: bool) {
         let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
         thread::spawn(move || {
             let result = backend.video(&track);
             let video = result.as_ref().ok().cloned();
-            if outbox.send(Message::Video(serial, result)).is_err() {
+            if outbox.send(Message::Video(serial, result)).is_err() || !comments {
                 return;
             }
             // 弹幕晚一点到没关系，不耽误出画面
@@ -1342,7 +1438,6 @@ impl Engine {
                 let _ = outbox.send(Message::Comments(serial, backend.comments(&video)));
             }
         });
-        Ok(())
     }
 
     fn video_ready(&mut self, serial: u64, result: Result<Video, Error>) {
@@ -1393,7 +1488,29 @@ impl Engine {
                     self.error = Some(e);
                 }
             }
-            Event::Failed(reason) => self.video_failed(reason),
+            Event::Sound { volume, muted } => {
+                let mut settings = self.settings.clone();
+                (settings.volume, settings.muted) = (volume, muted);
+                if settings != self.settings {
+                    if let Err(e) = self.store.save_settings(&settings) {
+                        eprintln!("设置保存失败：{e}");
+                    }
+                    self.settings = settings;
+                    self.player.set_volume(volume);
+                    self.player.set_mute(muted);
+                }
+            }
+            Event::Failed(reason) => {
+                // 地址可能刚好失效，重新取一次
+                if let (Some(video), Some(track)) = (&mut self.video, &self.track)
+                    && video.retry()
+                {
+                    let (serial, track) = (video.serial, track.clone());
+                    self.find_video(serial, track, false);
+                } else {
+                    self.video_failed(reason);
+                }
+            }
         }
     }
 
@@ -1547,6 +1664,12 @@ impl Engine {
             .save_settings(&settings)
             .map_err(|e| format!("设置保存失败：{e}"))?;
         let danmaku = self.settings.danmaku != settings.danmaku;
+        let sound = (settings.volume, settings.muted);
+        if sound != (self.settings.volume, self.settings.muted)
+            && let Some(video) = &self.video
+        {
+            video.set_sound(sound);
+        }
         self.settings = settings;
         if danmaku && let Some(video) = &mut self.video {
             video.show_comments(&self.settings.danmaku);
@@ -1591,11 +1714,10 @@ impl Engine {
             position,
             duration: self.duration,
             favorites: self.favorites.clone(),
+            queue: self.queue.clone(),
             searches: self.searches.clone(),
             played: self.played.clone(),
-            disliked: (self.played.iter().map(TrackId::from))
-                .filter(|id| self.disliked.contains(id))
-                .collect(),
+            disliked: self.disliked.clone(),
             accounts: {
                 let bilibili = self.account.as_ref().map(|a| (Source::Bilibili, &a.name));
                 let youtube = self.browser.as_ref().map(|b| (Source::Youtube, b));

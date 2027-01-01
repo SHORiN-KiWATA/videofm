@@ -9,14 +9,16 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use serde_json::{Value, json};
-use ybfm_source::Video;
+use ybfm_source::{Relay, Video};
 
 const PROGRAM: &str = "mpv";
+/// 设置音量的请求编号。
+const SOUND: u64 = 7;
 
 /// 本机有没有装 mpv。
 pub fn available() -> bool {
@@ -30,6 +32,8 @@ pub fn available() -> bool {
 pub enum Event {
     /// 出画面了。
     Started,
+    /// 在 mpv 里改了音量，0 到 100。
+    Sound { volume: u8, muted: bool },
     /// 窗口已关闭，`ended` 为放到了结尾。
     Closed { ended: bool },
     /// 没放出来。
@@ -53,6 +57,9 @@ pub struct Window {
     child: Arc<Mutex<Child>>,
     commands: UnixStream,
     position: Arc<AtomicU64>,
+    /// 还有几次音量设置没有得到答复。
+    setting: Arc<AtomicUsize>,
+    _relay: Option<Arc<Relay>>,
 }
 
 impl Window {
@@ -68,6 +75,11 @@ impl Window {
             .args(["--no-terminal", "--ytdl=no", "--idle=no", "--keep-open=no"])
             .args(["--loop-file=no", "--loop-playlist=no", "--force-window=yes"])
             .args(["--resume-playback=no", "--save-position-on-quit=no"])
+            // 默认会缓存两百多 MB，用不着
+            .args([
+                "--demuxer-max-bytes=48MiB",
+                "--demuxer-max-back-bytes=24MiB",
+            ])
             .args(["--sub-ass-override=no", "--input-ipc-client=fd://0"])
             .arg(format!("--start={:.3}", options.start.max(0.0)))
             .arg(format!("--volume={}", options.volume))
@@ -77,6 +89,13 @@ impl Window {
             ))
             .arg(format!("--force-media-title={}", options.title))
             .envs(options.display.iter().map(|(k, v)| (k, v)));
+        if video.relay.is_some() {
+            // 设了代理时，本机的地址也不能走代理
+            for name in ["no_proxy", "NO_PROXY"] {
+                let old = std::env::var(name).unwrap_or_default();
+                command.env(name, format!("127.0.0.1,{old}"));
+            }
+        }
         for (name, value) in &video.headers {
             match name.to_ascii_lowercase().as_str() {
                 "user-agent" => command.arg(format!("--user-agent={value}")),
@@ -108,11 +127,16 @@ impl Window {
             child: Arc::new(Mutex::new(child)),
             commands: ours.try_clone()?,
             position: Arc::new(AtomicU64::new(options.start.max(0.0).to_bits())),
+            setting: Arc::default(),
+            _relay: video.relay.clone(),
         };
-        window.command(json!(["observe_property", 1, "time-pos"]));
+        for (id, name) in [(1, "time-pos"), (2, "volume"), (3, "mute")] {
+            window.command(json!(["observe_property", id, name]));
+        }
         let (child, position) = (window.child.clone(), window.position.clone());
+        let (setting, sound) = (window.setting.clone(), (options.volume, options.muted));
         thread::spawn(move || {
-            let last = follow(ours, &position, &events);
+            let last = follow(ours, &position, &setting, sound, &events);
             let _ = lock(&child).wait();
             events(last);
         });
@@ -131,6 +155,13 @@ impl Window {
         self.command(json!(["set_property", "pause", pause]));
     }
 
+    pub fn set_sound(&self, volume: u8, muted: bool) {
+        self.setting.fetch_add(1, Ordering::Relaxed);
+        self.command(json!(["set_property", "mute", muted]));
+        let command = json!({ "command": ["set_property", "volume", volume], "request_id": SOUND });
+        self.write(&command);
+    }
+
     /// 第一次显示字幕。
     pub fn add_subtitles(&self, file: &Path) {
         self.command(json!(["sub-add", file.to_string_lossy(), "select", "弹幕"]));
@@ -145,9 +176,13 @@ impl Window {
         self.command(json!(["set_property", "sub-visibility", on]));
     }
 
-    /// 窗口可能正好关掉了，写不进去不用管。
     fn command(&self, command: Value) {
-        let line = format!("{}\n", json!({ "command": command }));
+        self.write(&json!({ "command": command }));
+    }
+
+    /// 窗口可能正好关掉了，写不进去不用管。
+    fn write(&self, message: &Value) {
+        let line = format!("{message}\n");
         let _ = (&self.commands).write_all(line.as_bytes());
     }
 }
@@ -163,14 +198,41 @@ fn lock(child: &Mutex<Child>) -> MutexGuard<'_, Child> {
 }
 
 /// 一直读到 mpv 退出，返回最后的结果。
-fn follow(stream: UnixStream, position: &AtomicU64, events: &impl Fn(Event)) -> Event {
+fn follow(
+    stream: UnixStream,
+    position: &AtomicU64,
+    setting: &AtomicUsize,
+    mut sound: (u8, bool),
+    events: &impl Fn(Event),
+) -> Event {
     let (mut started, mut ended, mut reason) = (false, false, None);
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if message["request_id"] == SOUND {
+            setting.fetch_sub(1, Ordering::Relaxed);
+        }
         match message["event"].as_str() {
+            Some("property-change") if message["name"] != "time-pos" => {
+                let mut now = sound;
+                match &message["data"] {
+                    Value::Bool(muted) => now.1 = *muted,
+                    data => match data.as_f64() {
+                        // mpv 可以放大到 100 以上
+                        Some(volume) => now.0 = volume.round().clamp(0.0, 100.0) as u8,
+                        None => continue,
+                    },
+                }
+                let changed = now != sound;
+                sound = now;
+                // 我们自己设置的还没生效完，这时收到的是旧值
+                if changed && setting.load(Ordering::Relaxed) == 0 {
+                    let (volume, muted) = now;
+                    events(Event::Sound { volume, muted });
+                }
+            }
             Some("property-change") => {
                 if let Some(at) = message["data"].as_f64() {
                     position.store(at.max(0.0).to_bits(), Ordering::Relaxed);
@@ -190,8 +252,46 @@ fn follow(stream: UnixStream, position: &AtomicU64, events: &impl Fn(Event)) -> 
     match started {
         true => Event::Closed { ended },
         false => Event::Failed(match reason {
-            Some(reason) => format!("视频播放失败：{reason}"),
+            Some(reason) if reason != "loading failed" => format!("视频播放失败：{reason}"),
+            Some(_) => "视频加载失败，请检查网络后重试".into(),
             None => "视频播放失败".into(),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    /// 代替 mpv 说话，检查哪些音量变化会上报。
+    #[test]
+    fn reports_volume_changes_made_in_mpv() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let setting = Arc::new(AtomicUsize::new(1));
+        let (sender, events) = channel();
+        let change = |name: &str, data: Value| {
+            json!({ "event": "property-change", "name": name, "data": data }).to_string() + "\n"
+        };
+        // 我们设成 40 的过程中收到的不算，之后的才是用户改的
+        let text = change("volume", json!(75.0))
+            + &change("volume", json!(40.0))
+            + &json!({ "request_id": SOUND, "error": "success" }).to_string()
+            + "\n"
+            + &change("volume", json!(55.0))
+            + &change("volume", json!(130.0))
+            + &change("mute", json!(true));
+        theirs.write_all(text.as_bytes()).unwrap();
+        drop(theirs);
+        follow(ours, &AtomicU64::new(0), &setting, (75, false), &|e| {
+            let _ = sender.send(e);
+        });
+        drop(sender);
+        let sound = |volume, muted| Event::Sound { volume, muted };
+        let seen: Vec<Event> = events.iter().collect();
+        assert_eq!(
+            seen,
+            [sound(55, false), sound(100, false), sound(100, true)]
+        );
     }
 }

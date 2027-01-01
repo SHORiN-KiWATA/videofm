@@ -67,14 +67,15 @@ impl Player {
         (player, events)
     }
 
-    /// 换成播放这个地址，从第 `at` 秒开始，并取消暂停。
-    pub fn load(&self, url: &str, headers: &[(String, String)], at: f64) -> Entry {
+    /// 换成播放这个音频，从第 `at` 秒开始，并取消暂停。
+    /// `urls` 是内容相同的几个地址，前面的不行就用后面的。
+    pub fn load<S: AsRef<str>>(&self, urls: &[S], headers: &[(String, String)], at: f64) -> Entry {
         let mut state = self.shared.lock();
         state.entries += 1;
         let entry = state.entries;
         state.task = Some(Arc::new(Task {
             entry,
-            url: url.to_owned(),
+            urls: urls.iter().map(|u| u.as_ref().to_owned()).collect(),
             headers: headers.to_vec(),
         }));
         state.duration = None;

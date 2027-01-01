@@ -2,16 +2,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cpui::{Align, Color, CursorIcon, IconName, Ui};
+use cpui::{Align, Color, CursorIcon, FillRule, IconName, Path, Rect, StrokeStyle, Tone, Ui};
 use ybfm_core::protocol::{Request, TrackId};
-use ybfm_core::{Source, Track, format_time};
+use ybfm_core::{Sort, Source, Track, format_time};
 
 use crate::covers::Size;
 use crate::draw::Glyph;
 use crate::look::WHITE;
 use crate::panels::segments;
 use crate::save::CoverAction;
-use crate::{Gui, IconButton, activated};
+use crate::{Gui, IconButton, activated, notify};
 
 const COVER: (f32, f32) = (96.0, 54.0);
 const ROW: f32 = 66.0;
@@ -35,6 +35,9 @@ pub struct Found {
     /// 每次搜索加一，用来认出过时的结果。
     serial: u64,
     source: Option<Source>,
+    sort: Sort,
+    /// 多选时选中的，按点选的先后。没有在多选时为 `None`。
+    pub picked: Option<Vec<Track>>,
     lists: HashMap<Source, Listing>,
 }
 
@@ -94,10 +97,16 @@ impl Gui {
             self.start_fm(query);
             return;
         }
+        self.list(query, self.status().settings.sort);
+    }
+
+    fn list(&mut self, query: &str, sort: Sort) {
         self.found = Found {
             query: query.to_owned(),
             serial: self.found.serial + 1,
             source: self.found.source,
+            sort,
+            picked: None,
             lists: HashMap::new(),
         };
         self.covers().forget_thumbs();
@@ -127,7 +136,8 @@ impl Gui {
         list.error = None;
         let page = list.page + 1;
         let (serial, query) = (self.found.serial, self.found.query.clone());
-        self.link().search(serial, query, source, page);
+        self.link()
+            .search(serial, query, source, page, self.found.sort);
     }
 
     pub(crate) fn results(&mut self, ui: &mut Ui<'_>) {
@@ -137,28 +147,48 @@ impl Gui {
         let Some(mut source) = chosen.or(sources.first().copied()) else {
             return;
         };
-        let bar = ui.row().w_fill().h(32).mt(14).mb(8).items_center();
-        bar.justify_between().children(|ui| {
+        let mut sort = None;
+        let bar = ui.row().w_fill().h(32).mt(14).mb(8).gap(4).items_center();
+        bar.children(|ui| {
+            if self.found.picked.is_some() {
+                self.picking_bar(ui);
+                return;
+            }
             if let [a, b] = sources[..] {
                 let items = [(a, a.label()), (b, b.label())];
                 segments(ui, &look, "音源", &mut source, items);
             } else {
                 ui.text("搜索结果").text_size(12).muted();
             }
-            let random = ui.button("随机播放").small().icon(IconName::Shuffle);
-            if random.clicked() {
-                let query = self.found.query.clone();
-                self.start_fm(&query);
+            ui.spacer();
+            let (label, other) = match self.found.sort {
+                Sort::Recommended => ("按推荐", Sort::Views),
+                Sort::Views => ("按播放量", Sort::Newest),
+                Sort::Newest => ("按最新", Sort::Recommended),
+            };
+            let button = ui.button(label).ghost().small().icon(IconName::Sort);
+            if button.tooltip("切换排序方式").clicked() {
+                sort = Some(other);
+            }
+            let select = IconButton::new(&look, Glyph::Icon(IconName::SquareCheck), "多选");
+            let select = select.size(30.0, 16.0).show(ui, &look);
+            if activated(ui, &select) {
+                self.found.picked = Some(Vec::new());
             }
         });
         self.found.source = Some(source);
+        if let Some(sort) = sort {
+            let query = self.found.query.clone();
+            self.list(&query, sort);
+        }
         if !self.found.lists.contains_key(&source) {
             self.fetch(source);
         }
 
         let list = self.found.lists.entry(source).or_default();
         let (loading, error) = (list.loading, list.error.clone());
-        let tracks = std::mem::take(&mut list.tracks);
+        let mut tracks = std::mem::take(&mut list.tracks);
+        tracks.retain(|t| !self.status().dislikes(t));
         if tracks.is_empty() {
             ui.column().fill().pb(60).center().gap(12).children(|ui| {
                 if loading {
@@ -220,6 +250,90 @@ impl Gui {
         }
     }
 
+    fn picking_bar(&mut self, ui: &mut Ui<'_>) {
+        let look = self.look;
+        let Some(picked) = &self.found.picked else {
+            return;
+        };
+        let count = picked.len();
+        ui.text(format_args!("已选 {count} 个")).muted();
+        ui.spacer();
+        let add = ui.button("加入播放列表").primary().small();
+        if add.disabled(count == 0).clicked() {
+            let tracks = self.found.picked.take().unwrap_or_default();
+            self.send(Request::Enqueue { tracks });
+            notify(
+                ui,
+                Tone::Success,
+                &format!("已将 {count} 个视频加入播放列表"),
+            );
+        }
+        let quit = IconButton::new(&look, Glyph::Icon(IconName::Close), "退出多选");
+        let quit = quit.size(30.0, 16.0).show(ui, &look);
+        if activated(ui, &quit) {
+            self.found.picked = None;
+        }
+    }
+
+    /// 指针移上来时的几个按钮。
+    fn result_buttons(&mut self, ui: &mut Ui<'_>, track: &Track) {
+        let look = self.look;
+        let status = self.status();
+        let queued = status.queued(track);
+        let favorite = status.favorites.iter().any(|f| f.track.same(track));
+        let small = |glyph, label| IconButton::new(&look, glyph, label).size(28.0, 16.0);
+        let mut hide = false;
+        ui.row().children(|ui| {
+            let info = small(Glyph::Icon(IconName::Info), "视频信息").show(ui, &look);
+            if activated(ui, &info) {
+                self.show_info(track.clone());
+            }
+            let queue = match queued {
+                true => small(Glyph::Icon(IconName::Check), "移出播放列表").color(look.accent),
+                false => small(Glyph::Icon(IconName::Plus), "加入播放列表"),
+            };
+            let queue = queue.show(ui, &look);
+            if activated(ui, &queue) {
+                self.send(match queued {
+                    true => Request::Dequeue {
+                        track: Some(track.into()),
+                    },
+                    false => Request::Enqueue {
+                        tracks: vec![track.clone()],
+                    },
+                });
+            }
+            let heart = match favorite {
+                true => small(Glyph::Heart, "取消收藏").color(look.heart),
+                false => small(Glyph::Icon(IconName::Heart), "收藏"),
+            };
+            let heart = heart.show(ui, &look);
+            if activated(ui, &heart) {
+                self.send(match favorite {
+                    true => Request::RemoveFavorites {
+                        tracks: vec![track.into()],
+                    },
+                    false => Request::AddFavorite {
+                        track: track.clone(),
+                        group: self.found.query.clone(),
+                    },
+                });
+            }
+            let dislike = small(Glyph::Icon(IconName::ThumbsDown), "不感兴趣").show(ui, &look);
+            if activated(ui, &dislike) {
+                hide = true;
+                self.send(Request::SetDisliked {
+                    track: track.clone(),
+                    on: true,
+                });
+            }
+        });
+        if hide {
+            // 同一批结果里不再显示，撤销要到不感兴趣列表
+            notify(ui, Tone::Neutral, "已标记为不感兴趣");
+        }
+    }
+
     fn result_row(&mut self, ui: &mut Ui<'_>, track: &Track) -> Option<CoverAction> {
         let mut action = None;
         let look = self.look;
@@ -227,7 +341,10 @@ impl Gui {
         let current = self.status().track.as_ref().is_some_and(|t| t.same(track));
         let cover = self.covers().get(track, Size::Thumb, false);
         let hovered = self.hovered_row.as_ref() == Some(&id);
-        let background = match (current, hovered) {
+        let picking = self.found.picked.is_some();
+        let picked = self.found.picked.as_ref();
+        let picked = picked.is_some_and(|p| p.iter().any(|t| t.same(track)));
+        let background = match (if picking { picked } else { current }, hovered) {
             (true, _) => look.accent_soft,
             (_, true) => look.hover,
             _ => Color::hex(0).alpha(0.0),
@@ -253,9 +370,11 @@ impl Gui {
                     let time = ui.text(format_time(track.duration)).text_size(10);
                     time.line_height(15).text_color(WHITE);
                 });
-                ui.row().absolute().inset(0).children(|ui| {
-                    action = self.cover_button(ui, track, COVER, 30.0);
-                });
+                if !picking {
+                    ui.row().absolute().inset(0).children(|ui| {
+                        action = self.cover_button(ui, track, COVER, 30.0);
+                    });
+                }
             });
             ui.column().w_fill().gap(2).children(|ui| {
                 let title = ui.text(&track.title).text_size(13).line_height(18);
@@ -263,13 +382,21 @@ impl Gui {
                 let artist = ui.text(&track.artist).text_size(12).line_height(16);
                 artist.muted().w_fill().truncate();
             });
-            if hovered {
-                let glyph = Glyph::Icon(IconName::Info);
-                let info = IconButton::new(&look, glyph, "视频信息").size(28.0, 16.0);
-                let info = info.show(ui, &look);
-                if activated(ui, &info) {
-                    self.show_info(track.clone());
-                }
+            if picking {
+                let mark = ui.canvas(20, 20).pointer_events_none();
+                mark.paint(|p| {
+                    let mut shape = Path::new();
+                    shape.rounded_rect(Rect::new(2.0, 2.0, 16.0, 16.0), 4.5);
+                    if picked {
+                        p.fill_path(&shape, FillRule::NonZero, look.accent);
+                        let tick = Rect::new(4.0, 4.0, 12.0, 12.0);
+                        p.icon(IconName::Check, tick, look.on_accent);
+                    } else {
+                        p.stroke_path(&shape, StrokeStyle::new(1.5), look.dim);
+                    }
+                });
+            } else if hovered {
+                self.result_buttons(ui, track);
             }
         });
         if row.hovered() != hovered {
@@ -278,6 +405,17 @@ impl Gui {
         }
         if row.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
+        }
+        if picking {
+            if row.clicked()
+                && let Some(list) = &mut self.found.picked
+            {
+                match picked {
+                    true => list.retain(|t| !t.same(track)),
+                    false => list.push(track.clone()),
+                }
+            }
+            return None;
         }
         action.or_else(|| row.clicked().then_some(CoverAction::Play))
     }

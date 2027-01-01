@@ -18,6 +18,7 @@ pub struct Watching {
     display: Vec<(String, String)>,
     start: f64,
     window: Option<Window>,
+    retried: bool,
     size: (u32, u32),
     comments: Option<Comments>,
     /// 弹幕文件，已经交给 mpv 时才有。
@@ -32,6 +33,7 @@ impl Watching {
             display,
             start,
             window: None,
+            retried: false,
             size: (0, 0),
             comments: None,
             file: None,
@@ -61,6 +63,18 @@ impl Watching {
         };
         self.window = Some(Window::open(video, &options, events)?);
         Ok(())
+    }
+
+    /// 没放出来时是否再试一次，只有第一次为真。
+    pub fn retry(&mut self) -> bool {
+        self.window = None;
+        !std::mem::replace(&mut self.retried, true)
+    }
+
+    pub fn set_sound(&self, (volume, muted): (u8, bool)) {
+        if let Some(window) = &self.window {
+            window.set_sound(volume, muted);
+        }
     }
 
     pub fn seek(&mut self, seconds: f64) {

@@ -8,7 +8,7 @@ use cpui::{
 };
 use ybfm_core::protocol::{Mode, Request, TrackId};
 use ybfm_core::{
-    Appearance, Danmaku, EndBehavior, FavMode, FavScope, Favorite, Level, Source, Track,
+    Appearance, Danmaku, EndBehavior, FavMode, FavScope, Favorite, Level, Sort, Source, Track,
     format_time,
 };
 
@@ -31,6 +31,8 @@ impl Gui {
             Panel::Login(Source::Youtube) => "登录 YouTube",
             Panel::Search => "搜索",
             Panel::History => "播放历史",
+            Panel::Queue => "播放列表",
+            Panel::Disliked => "不感兴趣列表",
             Panel::Info => "视频信息",
             Panel::Favorites => "收藏列表",
             Panel::Settings => "设置",
@@ -57,6 +59,8 @@ impl Gui {
             Panel::Search => ui.column().fill().px(12).children(|ui| self.search(ui)),
             Panel::Login(source) => self.login(ui, source),
             Panel::History => self.history(ui),
+            Panel::Queue => self.queue(ui),
+            Panel::Disliked => self.disliked(ui),
             Panel::Info => self.info(ui),
             Panel::Favorites => self.favorites(ui),
             Panel::Settings => self.settings(ui),
@@ -332,6 +336,11 @@ impl Gui {
         let room = (ui.window_size().0 - 44.0).clamp(0.0, MAX_CONTENT - 24.0);
         let keep = self.status().favorites.iter().any(|f| f.track.same(&track));
         let cover = self.covers().get(&track, Size::Large, keep);
+        let views = match self.details.get(&id) {
+            Some(Ok(d)) => d.views.map_or("未知".into(), count),
+            Some(Err(_)) => "未知".into(),
+            None => "正在加载…".into(),
+        };
         let (quality, description) = match self.details.get(&id) {
             Some(Ok(d)) if d.description.is_empty() => (d.quality.clone(), "暂无简介".into()),
             Some(Ok(d)) => (d.quality.clone(), d.description.clone()),
@@ -368,6 +377,7 @@ impl Gui {
                     };
                     row.show(ui, author, &track.artist);
                     row.show(ui, "音源", track.source.label());
+                    row.show(ui, "播放量", &views);
                     row.show(ui, "音质", &quality);
                     row.show(ui, "时长", format_time(track.duration));
                 });
@@ -427,7 +437,7 @@ impl Gui {
         let id = TrackId::from(track);
         let status = self.status();
         let current = status.track.as_ref().is_some_and(|t| t.same(track));
-        let disliked = status.disliked.contains(&id);
+        let disliked = status.dislikes(track);
         let cover = self.covers().get(track, Size::Thumb, false);
         let hovered = self.hovered_row.as_ref() == Some(&id);
         let background = match (current, hovered) {
@@ -458,7 +468,7 @@ impl Gui {
                 };
                 let mark = small(icon, label).show(ui, &look);
                 if activated(ui, &mark) {
-                    let (track, on) = (id.clone(), !disliked);
+                    let (track, on) = (track.clone(), !disliked);
                     self.send(Request::SetDisliked { track, on });
                 }
             });
@@ -482,6 +492,89 @@ impl Gui {
             Some(action) => self.cover_action(ui, track, action),
             None => {}
         }
+    }
+
+    // ---- 播放列表和不感兴趣列表 ----
+
+    fn queue(&mut self, ui: &mut Ui<'_>) {
+        let queue = self.status().queue.clone();
+        if queue.is_empty() {
+            empty(ui, "播放列表为空", "在搜索结果中点击“加入播放列表”");
+            return;
+        }
+        let bar = ui.row().w_fill().h(28).px(12).mb(6).justify_between();
+        bar.children(|ui| {
+            caption(ui, "当前视频放完后依次播放");
+            if ui.button("清空").ghost().small().clicked() {
+                self.send(Request::Dequeue { track: None });
+            }
+        });
+        let list = ui.list(queue.len()).estimated_row_height(54).fill();
+        let list = list.row_key(|i| TrackId::from(&queue[i]));
+        list.show(|ui, i| {
+            let track = TrackId::from(&queue[i]);
+            let remove = (IconName::Close, "移出播放列表");
+            match self.plain_row(ui, &queue[i], remove, true) {
+                Some(true) => {
+                    self.send(Request::PlayQueued { track });
+                    self.close();
+                }
+                Some(false) => self.send(Request::Dequeue { track: Some(track) }),
+                None => {}
+            }
+        });
+    }
+
+    fn disliked(&mut self, ui: &mut Ui<'_>) {
+        let mut tracks = self.status().disliked.clone();
+        tracks.reverse();
+        if tracks.is_empty() {
+            empty(
+                ui,
+                "暂无不感兴趣的视频",
+                "标记后不再播放，也不会出现在搜索结果中",
+            );
+            return;
+        }
+        let list = ui.list(tracks.len()).estimated_row_height(54).fill();
+        let list = list.row_key(|i| TrackId::from(&tracks[i]));
+        list.show(|ui, i| {
+            let undo = (IconName::Undo, "取消不感兴趣");
+            if self.plain_row(ui, &tracks[i], undo, false) == Some(false) {
+                let track = tracks[i].clone();
+                self.send(Request::SetDisliked { track, on: false });
+            }
+        });
+    }
+
+    /// 只有一个按钮的一行。点按钮返回 `Some(false)`，点其他地方返回 `Some(true)`。
+    fn plain_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        track: &Track,
+        (icon, label): (IconName, &str),
+        clickable: bool,
+    ) -> Option<bool> {
+        let look = self.look;
+        let cover = self.covers().get(track, Size::Thumb, false);
+        let row = ui.row().w_fill().h(52).mb(2).px(10).gap(12).rounded(10);
+        let row = match clickable {
+            true => row.hover(|s| s.bg(look.hover)),
+            false => row,
+        };
+        let (pressed, row) = row.children_with_response(|ui| {
+            song_cell(ui, &look, track, cover, false, |_| {});
+            let button = IconButton::new(&look, Glyph::Icon(icon), label).size(28.0, 16.0);
+            let button = button.show(ui, &look);
+            activated(ui, &button)
+        });
+        if pressed {
+            return Some(false);
+        }
+        if clickable && row.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        (clickable && row.clicked()).then_some(true)
     }
 
     // ---- 收藏列表 ----
@@ -787,6 +880,15 @@ impl Gui {
                         ui.switch(&mut s.show_results, "")
                             .aria_label("搜索时显示搜索结果");
                     });
+                    let tip = "搜索结果的初始顺序，随机 FM 也按此顺序。";
+                    rows.setting(ui, "默认排序方式", tip, |ui| {
+                        let items = [
+                            (Sort::Recommended, "推荐"),
+                            (Sort::Views, "播放量"),
+                            (Sort::Newest, "最新"),
+                        ];
+                        segments(ui, &look, "默认排序方式", &mut s.sort, items);
+                    });
                     let tip = "关闭后，可以搜到小说、解说等内容。仅对 Bilibili 有效。";
                     rows.setting(ui, "仅搜索音乐分区", tip, |ui| {
                         ui.switch(&mut s.music_only, "")
@@ -854,7 +956,7 @@ impl Gui {
                             .aria_label("保存时不再询问");
                     });
                 });
-                if has_mpv && s.watch {
+                if has_mpv && s.watch && s.bilibili {
                     section(ui, &look, "弹幕", |ui, rows| {
                         danmaku_settings(ui, &look, rows, &mut s.danmaku);
                     });
@@ -1193,6 +1295,13 @@ fn song_cell(
     });
 }
 
+fn empty(ui: &mut Ui<'_>, title: &str, about: &str) {
+    ui.column().fill().pb(60).center().gap(4).children(|ui| {
+        ui.text(title).font_medium();
+        ui.text(about).text_size(12).muted();
+    });
+}
+
 fn section(ui: &mut Ui<'_>, look: &Look, title: &str, f: impl FnOnce(&mut Ui<'_>, &mut Rows)) {
     ui.column().w_fill().gap(6).children(|ui| {
         caption(ui, title);
@@ -1237,5 +1346,39 @@ impl Rows {
                 ui.text(name).tooltip(tip);
                 f(ui);
             });
+    }
+}
+
+/// 一万以上写成“12.3万”“1.2亿”。
+fn count(n: u64) -> String {
+    let (unit, name) = match n {
+        0..10_000 => return n.to_string(),
+        10_000..100_000_000 => (10_000, "万"),
+        _ => (100_000_000, "亿"),
+    };
+    // 只舍不入，免得出现“10000万”
+    let tenths = n / (unit / 10);
+    match tenths % 10 {
+        0 => format!("{}{name}", tenths / 10),
+        rest => format!("{}.{rest}{name}", tenths / 10),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count;
+
+    #[test]
+    fn counts_read_naturally() {
+        let cases = [
+            (9_999, "9999"),
+            (10_000, "1万"),
+            (123_456, "12.3万"),
+            (99_999_999, "9999.9万"),
+            (1_773_150_484, "17.7亿"),
+        ];
+        for (n, text) in cases {
+            assert_eq!(count(n), text);
+        }
     }
 }

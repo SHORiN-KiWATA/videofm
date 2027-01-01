@@ -3,26 +3,32 @@
 mod bilibili;
 mod danmaku;
 mod download;
+mod relay;
 mod youtube;
 
 pub use bilibili::{Poll, Ticket};
 pub use danmaku::{Comment, Comments, Kind, Rules};
 pub use download::Progress;
+pub use relay::Relay;
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Arc;
 
-use ybfm_core::{Source, Track};
+use ybfm_core::{Sort, Source, Track};
 
 /// 每个关键词最多翻到第几页。越往后越不相关。
 pub const MAX_PAGE: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct Stream {
-    pub url: String,
+    /// 内容相同的几个地址，前面的不行就用后面的。
+    pub urls: Vec<String>,
     pub headers: Vec<(String, String)>,
     pub quality: String,
     pub description: String,
+    /// 播放量，取不到时为 `None`。
+    pub views: Option<u64>,
     /// 各集的标题，只有一集时为空。
     pub parts: Vec<String>,
 }
@@ -38,6 +44,8 @@ pub struct Video {
     pub duration: f64,
     /// 取弹幕用的 (cid, aid)，仅 Bilibili 有。
     pub chat: Option<(u64, u64)>,
+    /// 地址由它提供，看完之前要留着。
+    pub relay: Option<Arc<Relay>>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,18 +66,19 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// `music` 为只搜音乐分区，仅 Bilibili 支持。
     /// 搜索第 `page` 页（从 1 开始），顺序和网站给出的一致。页数超出时返回空列表。
+    /// `music` 为只搜音乐分区，仅 Bilibili 支持。
     pub fn search(
         &self,
         source: Source,
         query: &str,
         page: u32,
         music: bool,
+        sort: Sort,
     ) -> Result<Vec<Track>, Error> {
         match source {
-            Source::Bilibili => self.bilibili.search(query, page, music),
-            Source::Youtube => self.youtube.search(query, page),
+            Source::Bilibili => self.bilibili.search(query, page, music, sort),
+            Source::Youtube => self.youtube.search(query, page, sort),
         }
     }
 

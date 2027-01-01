@@ -103,7 +103,7 @@ fn serve(mut stream: TcpStream, seen: &AtomicU32, act: &dyn Fn(u32) -> Act) -> O
 #[test]
 fn plays_to_the_end() {
     let (player, events) = start();
-    let entry = player.load(&media("short.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("short.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
     let begin = Instant::now();
     assert_eq!(next(&events), Event::Finished(entry));
@@ -117,7 +117,7 @@ fn plays_every_container() {
     for (name, duration) in [("list.m3u8", 12.0), ("steps.m4a", 40.0), ("long.m4a", 60.0)] {
         for base in [media(name), format!("{url}/{name}")] {
             let (player, events) = start();
-            let entry = player.load(&base, &[], duration - 0.6);
+            let entry = player.load(&[&base], &[], duration - 0.6);
             assert_eq!(next(&events), Event::Started(entry), "{base}");
             assert!(
                 (player.duration().unwrap() - duration).abs() < 0.1,
@@ -132,7 +132,7 @@ fn plays_every_container() {
 #[test]
 fn seeking_lands_on_the_right_sound() {
     let (player, events) = start();
-    let entry = player.load(&media("steps.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("steps.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
     // 频率每 5 秒升高 100 Hz，越往后峰值所在频段越高
     let peak = |at: f64| {
@@ -153,9 +153,9 @@ fn seeking_lands_on_the_right_sound() {
 #[test]
 fn replacing_a_track_is_not_an_ending() {
     let (player, events) = start();
-    let first = player.load(&media("long.m4a"), &[], 0.0);
+    let first = player.load(&[&media("long.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(first));
-    let second = player.load(&media("short.m4a"), &[], 0.0);
+    let second = player.load(&[&media("short.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(second));
     assert_eq!(next(&events), Event::Finished(second));
 }
@@ -163,7 +163,7 @@ fn replacing_a_track_is_not_an_ending() {
 #[test]
 fn pausing_holds_the_position() {
     let (player, events) = start();
-    let entry = player.load(&media("long.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("long.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
     sleep(Duration::from_millis(200));
     player.set_pause(true);
@@ -188,7 +188,7 @@ fn survives_a_flaky_network() {
         _ => Act::Serve,
     });
     let (player, events) = start();
-    let entry = player.load(&format!("{url}/long.m4a"), &[], 55.0);
+    let entry = player.load(&[&format!("{url}/long.m4a")], &[], 55.0);
     assert_eq!(next(&events), Event::Started(entry));
     assert_eq!(next(&events), Event::Finished(entry));
     assert!(count.load(Ordering::SeqCst) >= 4);
@@ -198,7 +198,7 @@ fn survives_a_flaky_network() {
 fn reports_an_expired_address() {
     let (url, count) = server(|n| if n < 3 { Act::Serve } else { Act::Refuse });
     let (player, events) = start();
-    let entry = player.load(&format!("{url}/long.m4a"), &[], 0.0);
+    let entry = player.load(&[&format!("{url}/long.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
     player.seek(50.0);
     match next(&events) {
@@ -216,12 +216,12 @@ fn reports_an_expired_address() {
 fn a_stuck_server_does_not_block_the_next_track() {
     let (url, _) = server(|_| Act::Hang);
     let (player, events) = start();
-    player.load(&format!("{url}/long.m4a"), &[], 0.0);
+    player.load(&[&format!("{url}/long.m4a")], &[], 0.0);
     sleep(Duration::from_millis(200));
     let begin = Instant::now();
-    let entry = player.load(&media("long.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("long.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
-    player.load(&format!("{url}/long.m4a"), &[], 0.0);
+    player.load(&[&format!("{url}/long.m4a")], &[], 0.0);
     sleep(Duration::from_millis(200));
     drop(player);
     assert!(
@@ -236,7 +236,7 @@ fn reports_what_it_cannot_play() {
     let (player, events) = start();
     for name in ["没有这个文件", "player.rs", "media/list0.aac"] {
         let path = format!("{}/tests/{name}", env!("CARGO_MANIFEST_DIR"));
-        let entry = player.load(&path, &[], 0.0);
+        let entry = player.load(&[&path], &[], 0.0);
         assert!(
             matches!(next(&events), Event::Failed(e, _) if e == entry),
             "{name}"
@@ -247,9 +247,9 @@ fn reports_what_it_cannot_play() {
 #[test]
 fn a_crashing_decoder_only_loses_one_track() {
     let (player, events) = start();
-    let entry = player.load(&media("odd.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("odd.m4a")], &[], 0.0);
     while !matches!(next(&events), Event::Failed(e, _) if e == entry) {}
-    let entry = player.load(&media("short.m4a"), &[], 0.0);
+    let entry = player.load(&[&media("short.m4a")], &[], 0.0);
     assert_eq!(next(&events), Event::Started(entry));
 }
 
@@ -258,11 +258,26 @@ fn rapid_changes_end_on_the_last_one() {
     let (player, events) = start();
     let mut last = 0;
     for i in 0..60 {
-        last = player.load(&media("long.m4a"), &[], f64::from(i));
+        last = player.load(&[&media("long.m4a")], &[], f64::from(i));
         player.seek(f64::from(60 - i) * 0.9);
         if i % 7 == 0 {
             sleep(Duration::from_millis(15));
         }
     }
     while next(&events) != Event::Started(last) {}
+}
+
+#[test]
+fn switches_to_another_address() {
+    let (bad, refused) = server(|_| Act::Refuse);
+    let (player, events) = start();
+    let urls = [format!("{bad}/long.m4a"), media("long.m4a")];
+    let begin = Instant::now();
+    let entry = player.load(&urls, &[], 0.0);
+    assert_eq!(next(&events), Event::Started(entry));
+    assert!(begin.elapsed() < Duration::from_secs(1), "换地址不用等");
+    player.seek(30.0);
+    sleep(Duration::from_millis(500));
+    assert!(player.position() > 30.0);
+    assert_eq!(refused.load(Ordering::SeqCst), 1, "之后一直用能用的");
 }

@@ -59,11 +59,32 @@ impl Store {
         write(&self.played, played)
     }
 
-    pub fn load_disliked(&self) -> io::Result<Vec<TrackId>> {
-        Ok(read(&self.disliked)?.unwrap_or_default())
+    /// 旧版只记了编号，标题等是空的。
+    pub fn load_disliked(&self) -> io::Result<Vec<Track>> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Full(Track),
+            Id(TrackId),
+        }
+        let saved: Vec<Saved> = read(&self.disliked)?.unwrap_or_default();
+        let fill = |saved| match saved {
+            Saved::Full(track) => track,
+            Saved::Id(TrackId { source, id }) => Track {
+                id,
+                source,
+                title: String::new(),
+                artist: String::new(),
+                duration: 0,
+                url: String::new(),
+                cover_url: String::new(),
+                part: 0,
+            },
+        };
+        Ok(saved.into_iter().map(fill).collect())
     }
 
-    pub fn save_disliked(&self, disliked: &[TrackId]) -> io::Result<()> {
+    pub fn save_disliked(&self, disliked: &[Track]) -> io::Result<()> {
         write(&self.disliked, disliked)
     }
 

@@ -1,10 +1,10 @@
 //! 把视频保存成文件。
 
-use std::cell::Cell;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -22,8 +22,13 @@ pub(crate) fn partial(path: &Path) -> PathBuf {
 }
 
 /// 每次取这么多，断开时只需要重取这一段。
-const CHUNK: u64 = 4 * 1024 * 1024;
+pub(crate) const CHUNK: u64 = 4 * 1024 * 1024;
 const RETRIES: u32 = 8;
+/// 取一段最多等多久，超过就换线路。都慢时逐轮加倍。
+const PATIENCE: Duration = Duration::from_secs(10);
+const MAX_PATIENCE: Duration = Duration::from_secs(30);
+/// 太短的一段测不准速度。
+const MEASURABLE: u64 = 1024 * 1024;
 /// 每秒不到这么多就算慢，去试试别的线路。
 const SLOW: f64 = 8.0 * 1024.0 * 1024.0;
 
@@ -35,15 +40,25 @@ pub(crate) struct Part {
 /// 一条线路。快慢可能差十倍，所以边下载边测速。
 struct Line {
     url: String,
-    /// 每秒多少字节，还没用过时为 `None`。
-    speed: Cell<Option<f64>>,
+    /// 每秒多少字节，以位的形式存放。还没用过时当作 [`SLOW`]。
+    speed: AtomicU64,
+}
+
+impl Line {
+    fn speed(&self) -> f64 {
+        f64::from_bits(self.speed.load(Ordering::Relaxed))
+    }
+
+    fn set_speed(&self, speed: f64) {
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+    }
 }
 
 impl Part {
     pub fn new(urls: impl IntoIterator<Item = String>) -> Self {
         let line = |url| Line {
             url,
-            speed: Cell::new(None),
+            speed: AtomicU64::new(SLOW.to_bits()),
         };
         Self {
             lines: urls.into_iter().map(line).collect(),
@@ -52,9 +67,8 @@ impl Part {
 
     /// 目前最快的。都慢的时候先试没用过的。
     fn pick(&self) -> Option<&Line> {
-        let speed = |l: &&Line| l.speed.get().unwrap_or(SLOW);
         // 一样快时取前面的
-        (self.lines.iter().rev()).max_by(|a, b| speed(a).total_cmp(&speed(b)))
+        (self.lines.iter().rev()).max_by(|a, b| a.speed().total_cmp(&b.speed()))
     }
 }
 
@@ -105,7 +119,15 @@ fn fetch_all(
     // 先各取开头一段，知道总共有多大
     let mut heads = Vec::new();
     for part in parts {
-        heads.push(fetch(&agent, part, headers, 0, progress, 0.0)?);
+        heads.push(fetch(
+            &agent,
+            part,
+            headers,
+            0,
+            (CHUNK, PATIENCE),
+            progress,
+            0.0,
+        )?);
     }
     let total: u64 = heads.iter().map(|(_, size)| size).sum();
     let mut done = 0;
@@ -124,25 +146,37 @@ fn fetch_all(
             if at >= size {
                 break;
             }
-            data = fetch(&agent, part, headers, at, progress, ratio)?.0;
+            data = fetch(
+                &agent,
+                part,
+                headers,
+                at,
+                (CHUNK, PATIENCE),
+                progress,
+                ratio,
+            )?
+            .0;
         }
     }
     Ok(())
 }
 
-/// 取从 `at` 开始的一段，返回内容和整个文件的大小。
-fn fetch(
+/// 取从 `at` 开始的最多 `length` 字节，返回内容和整个文件的大小。
+pub(crate) fn fetch(
     agent: &Agent,
     part: &Part,
     headers: &[(String, String)],
     at: u64,
+    (length, patience): (u64, Duration),
     progress: Progress<'_>,
     ratio: f32,
 ) -> Result<(Vec<u8>, u64), Error> {
     let mut reason = String::from("没有可用的地址");
     for attempt in 0..RETRIES {
-        if attempt > 0 {
-            thread::sleep(Duration::from_millis(u64::from(attempt) * 300));
+        // 先马上换线路，都试过了再等
+        let round = attempt / (part.lines.len() as u32).max(1);
+        if round > 0 {
+            thread::sleep(Duration::from_millis(u64::from(round) * 300));
         }
         if !progress(ratio) {
             return Err(cancelled());
@@ -150,20 +184,19 @@ fn fetch(
         let Some(line) = part.pick() else {
             break;
         };
+        let limit = (patience * 2u32.pow(round)).min(MAX_PATIENCE);
         let begin = Instant::now();
-        match fetch_once(agent, &line.url, headers, at) {
+        match fetch_once(agent, &line.url, headers, at, (length, limit)) {
             Ok(result) => {
                 let speed = result.0.len() as f64 / begin.elapsed().as_secs_f64().max(0.001);
-                // 末尾不满一段的测不准
-                if result.0.len() as u64 == CHUNK {
-                    line.speed.set(Some(speed));
+                if result.0.len() as u64 >= MEASURABLE {
+                    line.set_speed(speed);
                 }
                 return Ok(result);
             }
             Err(e) => {
                 // 出错的排到后面，都出错时轮流重试
-                let speed = line.speed.get().unwrap_or(SLOW);
-                line.speed.set(Some(speed / 16.0));
+                line.set_speed(line.speed() / 16.0);
                 reason = e;
             }
         }
@@ -176,9 +209,11 @@ fn fetch_once(
     url: &str,
     headers: &[(String, String)],
     at: u64,
+    (length, timeout): (u64, Duration),
 ) -> Result<(Vec<u8>, u64), String> {
-    let range = format!("bytes={at}-{}", at + CHUNK - 1);
-    let mut request = agent.get(url).header("Range", range);
+    let range = format!("bytes={at}-{}", at + length - 1);
+    let request = agent.get(url).config().timeout_global(Some(timeout));
+    let mut request = request.build().header("Range", range);
     for (name, value) in headers {
         request = request.header(name, value);
     }
@@ -186,9 +221,9 @@ fn fetch_once(
     let size = (response.headers().get("content-range"))
         .and_then(|v| v.to_str().ok()?.rsplit('/').next()?.parse::<u64>().ok())
         .ok_or("服务器不支持分段下载")?;
-    let body = response.body_mut().with_config().limit(CHUNK + 1);
+    let body = response.body_mut().with_config().limit(length + 1);
     let data = body.read_to_vec().map_err(|e| e.to_string())?;
-    if data.len() as u64 != CHUNK.min(size.saturating_sub(at)) {
+    if data.len() as u64 != length.min(size.saturating_sub(at)) {
         return Err("连接中断".into());
     }
     Ok((data, size))

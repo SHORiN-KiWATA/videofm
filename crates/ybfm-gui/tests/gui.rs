@@ -13,7 +13,7 @@ use ybfm_core::protocol::{
     Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Playback, Push, Request,
     Response, Status, Video,
 };
-use ybfm_core::{Appearance, Favorite, Settings, Source, Track};
+use ybfm_core::{Appearance, Favorite, Settings, Sort, Source, Track};
 use ybfm_gui::{Gui, HEIGHT, WIDTH};
 use ybfm_ipc::Connection;
 
@@ -24,6 +24,7 @@ const GOLD: &str = "@define-color window_bg_color #221f17; @define-color window_
 struct Fake {
     status: Status,
     requests: Vec<Request>,
+    sorts: Vec<Option<Sort>>,
 }
 
 struct Test {
@@ -95,7 +96,8 @@ fn status() -> Status {
         favorites,
         searches: vec!["日文 原版 起风了".into(), "周杰伦".into(), "lofi".into()],
         played: favorites_order.clone(),
-        disliked: vec![(&favorites_order[1]).into()],
+        disliked: vec![favorites_order[1].clone()],
+        queue: Vec::new(),
         accounts: Vec::new(),
         browsers: vec!["Firefox".into(), "Chrome".into(), "Chromium".into()],
         login: None,
@@ -142,17 +144,20 @@ fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
                 query,
                 source,
                 page,
+                sort,
             } => {
                 let list = match (query.as_str(), page) {
                     ("断网", _) => Response::Error("网络连接失败".into()),
                     ("没有", _) | (_, 3..) => Response::Results(Vec::new()),
                     _ => Response::Results((0..20).map(|i| found(source, page, i)).collect()),
                 };
+                fake.lock().unwrap().sorts.push(sort);
                 connection.send(&list)?;
             }
             Request::Describe { .. } => {
                 let details = Details {
                     quality: "AAC · 319 kbps".into(),
+                    views: Some(1_234_567),
                     description: "一镜到底的钢琴特别版。\n第二行简介".into(),
                 };
                 connection.send(&Response::Details(details))?;
@@ -184,6 +189,7 @@ impl Test {
         let fake = Arc::new(Mutex::new(Fake {
             status,
             requests: Vec::new(),
+            sorts: Vec::new(),
         }));
         let server = fake.clone();
         let connect = Arc::new(move || {
@@ -367,8 +373,96 @@ fn listing_results() {
     t.ui.click(Role::RadioButton, "YouTube");
     t.run(300);
     t.shot("results-youtube");
-    t.click("随机播放");
-    t.sent(&["\"fm\"", "影之刃零"]);
+    t.click("按推荐");
+    assert!(t.ui.find(Role::Button, "按播放量").is_some());
+    let last = *t.fake.lock().unwrap().sorts.last().unwrap();
+    assert_eq!(last, Some(Sort::Views));
+    t.click("按播放量");
+    t.click("按最新");
+    assert!(t.ui.find(Role::Button, "按推荐").is_some());
+}
+
+#[test]
+fn queueing_results() {
+    let mut t = Test::new("queueing", status());
+    t.click("搜索");
+    t.ui.type_text("影之刃零");
+    t.ui.key(Key::Enter);
+    t.run(400);
+    let row = t.ui.get(Role::Label, "影之刃零 1-1").rect();
+    let first = (row.x + 10.0, row.y + 5.0);
+    t.ui.move_to(first);
+    t.run(200);
+    t.click("加入播放列表");
+    t.sent(&["enqueue", "1-1"]);
+    t.click("收藏");
+    t.sent(&["add_favorite", "1-1", "\"group\":\"影之刃零\""]);
+    t.click("不感兴趣");
+    t.sent(&["set_disliked", "1-1", "\"on\":true"]);
+    t.click("多选");
+    t.ui.click_at((first.0, first.1 + 136.0));
+    t.run(100);
+    t.ui.click_at(first);
+    t.run(200);
+    assert!(t.has("已选 2 个"));
+    t.shot("results-picking");
+    t.click("加入播放列表");
+    let sent = t.requests().join("");
+    let (a, b) = (sent.find("1-3").unwrap(), sent.find("1-1").unwrap());
+    assert!(a < b, "按点选的先后：{sent}");
+    t.click("多选");
+    t.ui.key(Key::Escape);
+    t.run(200);
+    assert!(t.has("搜索"), "先退出多选，不关面板");
+
+    let mut with = status();
+    with.queue = with.played.clone();
+    let mut t = Test::new("queue", with);
+    open_menu(&mut t, "播放列表");
+    t.shot("queue");
+    let buttons = t.ui.all(Role::Button).into_iter();
+    let remove = { buttons }.find(|b| b.name() == Some("移出播放列表"));
+    let remove = remove.unwrap().rect();
+    t.ui.click_at((remove.x + 10.0, remove.y + 10.0));
+    t.run(300);
+    t.sent(&["dequeue"]);
+    let song = t.ui.get(Role::Label, "Lemon").rect();
+    t.ui.click_at((song.x + 20.0, song.y + 10.0));
+    t.run(300);
+    t.sent(&["play_queued", "b4"]);
+    open_menu(&mut t, "不感兴趣列表");
+    t.shot("disliked");
+    t.click("取消不感兴趣");
+    t.sent(&["set_disliked", "b4", "\"on\":false"]);
+}
+
+#[test]
+fn panels_drag_from_the_very_top() {
+    let mut t = Test::new("drag", status());
+    t.ui.resize(900.0, 700.0);
+    t.run(200);
+    t.click("搜索");
+    for at in [(30.0, 8.0), (450.0, 8.0), (450.0, 34.0), (860.0, 40.0)] {
+        t.ui.press_at(at);
+        let moved = t.ui.move_to((at.0 + 20.0, at.1 + 10.0)).drag_window;
+        let output = t.ui.release_at((at.0 + 20.0, at.1 + 10.0));
+        assert!(moved || output.drag_window, "{at:?}");
+    }
+}
+
+#[test]
+fn tooltips_wait_and_covers_fade() {
+    let mut t = Test::new("hover", status());
+    let title = t.ui.get(Role::Label, "红莲华 (THE FIRST TAKE)").rect();
+    t.ui.move_to((title.x + 30.0, title.y + 10.0));
+    t.run(250);
+    t.shot("tooltip-early");
+    t.ui.move_to((200.0, 130.0));
+    t.ui.advance(Duration::from_millis(16));
+    t.ui.advance(Duration::from_millis(60));
+    t.shot("cover-fading");
+    t.run(300);
+    t.shot("cover-hover");
 }
 
 #[test]
@@ -471,7 +565,7 @@ fn details() {
     let mut t = Test::new("info", status());
     t.click("视频信息");
     t.shot("info");
-    assert!(t.has("AAC · 319 kbps"));
+    assert!(t.has("AAC · 319 kbps") && t.has("123.4万"));
     t.ui.scroll_at((200.0, 300.0), 0.0, 2000.0);
     t.run(500);
     t.shot("info-end");

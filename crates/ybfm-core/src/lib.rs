@@ -94,6 +94,8 @@ pub struct Settings {
     pub show_results: bool,
     /// 只搜 Bilibili 的音乐分区。YouTube 没有对应的分区。
     pub music_only: bool,
+    /// 搜索时的默认排序方式。
+    pub sort: Sort,
     /// 可以用 mpv 看视频。
     pub watch: bool,
     /// 保存视频和封面时直接存到下载目录。
@@ -116,6 +118,7 @@ impl Default for Settings {
             show_cover: true,
             show_results: true,
             music_only: true,
+            sort: Sort::Recommended,
             watch: true,
             save_directly: false,
             danmaku: Danmaku::default(),
@@ -123,6 +126,17 @@ impl Default for Settings {
             muted: false,
         }
     }
+}
+
+/// 搜索结果的排序方式。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    /// 网站给出的顺序。
+    #[default]
+    Recommended,
+    Views,
+    Newest,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

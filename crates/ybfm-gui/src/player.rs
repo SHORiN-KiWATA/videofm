@@ -299,7 +299,7 @@ impl Gui {
                 if activated(ui, &dislike)
                     && let Some(track) = &self.status().track
                 {
-                    let track = track.into();
+                    let track = track.clone();
                     self.send(Request::SetDisliked { track, on: true });
                 }
                 let mut info = IconButton::new(&look, Glyph::Icon(IconName::Info), "视频信息");
@@ -329,6 +329,7 @@ impl Gui {
         let timer = self.status().timer;
         let status = self.status();
         let track = status.track.clone();
+        let queued = status.queue.len();
         let (mut chosen, mut action) = (None, None);
         ui.dropdown_menu(&more)
             .side(Side::Top)
@@ -337,6 +338,16 @@ impl Gui {
                 if let Some(track) = &track {
                     action = cover_menu(ui, status, track);
                     ui.menu_separator();
+                }
+                let mut item = ui.menu_item("播放列表").icon(IconName::List);
+                if queued > 0 {
+                    item = item.description(queued);
+                }
+                if item.clicked() {
+                    chosen = Some(Panel::Queue);
+                }
+                if ui.menu_item("不感兴趣列表").icon(IconName::Ban).clicked() {
+                    chosen = Some(Panel::Disliked);
                 }
                 let mut item = ui.menu_item("定时暂停").icon(IconName::Timer);
                 if let Some((left, _)) = timer {

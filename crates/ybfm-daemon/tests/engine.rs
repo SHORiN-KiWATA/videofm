@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ybfm_core::protocol::{
     DownloadState, LoginPhase, Mode, Playback, Push, Request, Response, Status, TrackId, Video,
 };
-use ybfm_core::{EndBehavior, FavMode, Source, Track};
+use ybfm_core::{EndBehavior, FavMode, Sort, Source, Track};
 use ybfm_daemon::{Backend, Engine, Handle, Store};
 use ybfm_player::Output;
 use ybfm_source::{Comments, Error, Poll, Progress, Stream, Ticket, Video as Movie};
@@ -19,6 +19,8 @@ use ybfm_source::{Comments, Error, Poll, Progress, Stream, Ticket, Video as Movi
 struct Fake {
     searches: AtomicU32,
     music: AtomicBool,
+    sort: Mutex<Sort>,
+    videos: AtomicU32,
     polls: AtomicU32,
     comments: AtomicU32,
     login: Mutex<Option<String>>,
@@ -32,9 +34,11 @@ impl Backend for Fake {
         query: &str,
         page: u32,
         music: bool,
+        sort: Sort,
     ) -> Result<Vec<Track>, Error> {
         self.searches.fetch_add(1, Ordering::Relaxed);
         self.music.store(music, Ordering::Relaxed);
+        *self.sort.lock().unwrap() = sort;
         match query {
             "断网" => return Err(Error("连不上".into())),
             "空" => return Ok(Vec::new()),
@@ -85,11 +89,14 @@ impl Backend for Fake {
     }
 
     fn video(&self, track: &Track) -> Result<Movie, Error> {
+        let tries = self.videos.fetch_add(1, Ordering::Relaxed);
         if track.title.contains('盲') {
             return Err(Error("没有画面".into()));
         }
         let name = match track.title.contains('短') {
             true => "short",
+            // 第一次给的地址放不了
+            false if track.title.contains('挫') && tries == 0 => "missing",
             false => "long",
         };
         Ok(Movie {
@@ -130,12 +137,13 @@ impl Backend for Fake {
             return Err(Error("视频不见了".into()));
         }
         Ok(Stream {
-            url: format!(
+            urls: vec![format!(
                 "{}/../ybfm-player/tests/media/{name}.m4a",
                 env!("CARGO_MANIFEST_DIR")
-            ),
+            )],
             headers: Vec::new(),
             quality: "测试音质".into(),
+            views: Some(7),
             description: "简介".into(),
             parts: match track.title.contains('集') {
                 true => vec!["上".into(), "中".into(), "下".into()],
@@ -435,15 +443,16 @@ fn details_are_available() {
 fn disliked_tracks_never_come_back() {
     let mut rig = Rig::new("dislike");
     rig.fm("长");
-    let bad = TrackId::from(&rig.playing());
+    let hated = rig.playing();
+    let bad = TrackId::from(&hated);
     rig.ask(Request::SetDisliked {
-        track: bad.clone(),
+        track: hated.clone(),
         on: true,
     });
     let next = rig.until("换歌", |s| {
         s.playback == Playback::Playing && s.track.as_ref().is_some_and(|t| bad != t.into())
     });
-    assert_eq!(next.disliked, std::slice::from_ref(&bad));
+    assert_eq!(next.disliked, std::slice::from_ref(&hated));
     // 重启后再搜同样的词，把两个网站的第一页都放一遍
     rig.close();
     let rig = Rig::open(rig.dir.clone());
@@ -453,7 +462,7 @@ fn disliked_tracks_never_come_back() {
         rig.ask(Request::Next);
     }
     let status = rig.ask(Request::SetDisliked {
-        track: bad,
+        track: hated,
         on: false,
     });
     assert!(status.disliked.is_empty());
@@ -470,10 +479,7 @@ fn disliking_a_favorite_removes_it() {
         track: None,
     });
     rig.playing();
-    let status = rig.ask(Request::SetDisliked {
-        track: TrackId::from(&track),
-        on: true,
-    });
+    let status = rig.ask(Request::SetDisliked { track, on: true });
     assert!(status.favorites.is_empty());
     assert_eq!(status.playback, Playback::Paused, "没有别的收藏了");
 }
@@ -582,6 +588,7 @@ fn results(rig: &Rig, query: &str) -> Vec<Track> {
         query: query.into(),
         source: Source::Bilibili,
         page: 1,
+        sort: None,
     };
     match rig.handle.request(request) {
         Response::Results(list) => list,
@@ -601,7 +608,7 @@ fn results_play_in_order() {
     assert_eq!(status.searches[0], "长曲");
 
     rig.ask(Request::SetDisliked {
-        track: (&tracks[3]).into(),
+        track: tracks[3].clone(),
         on: true,
     });
     rig.ask(Request::PlayResults {
@@ -792,4 +799,82 @@ fn downloads() {
     rig.close();
     assert!(begin.elapsed() < Duration::from_secs(1));
     assert!(!path.exists());
+}
+
+#[test]
+fn queue_plays_next_then_goes_back() {
+    let rig = Rig::new("queue");
+    let (list, extra) = (results(&rig, "长曲"), results(&rig, "长书"));
+    rig.ask(Request::PlayResults {
+        query: "长曲".into(),
+        tracks: list.clone(),
+        index: 0,
+    });
+    rig.playing();
+    let tracks = vec![extra[0].clone(), extra[1].clone(), extra[0].clone()];
+    assert_eq!(rig.ask(Request::Enqueue { tracks }).queue.len(), 2);
+    rig.ask(Request::Next);
+    assert!(rig.playing().same(&extra[0]));
+    rig.ask(Request::Prev);
+    assert!(rig.playing().same(&list[0]), "上一首回到插播之前");
+    rig.ask(Request::Next);
+    assert!(rig.playing().same(&extra[1]));
+    let track = Some(TrackId::from(&extra[2]));
+    let tracks = vec![extra[2].clone()];
+    rig.ask(Request::Enqueue { tracks });
+    assert!(rig.ask(Request::Dequeue { track }).queue.is_empty());
+    let tracks = vec![extra[4].clone(), extra[5].clone()];
+    rig.ask(Request::Enqueue { tracks });
+    let track = TrackId::from(&extra[5]);
+    let status = rig.ask(Request::PlayQueued { track });
+    assert_eq!(status.queue, [extra[4].clone()]);
+    assert!(rig.playing().same(&extra[5]));
+    rig.ask(Request::Dequeue { track: None });
+    rig.ask(Request::Next);
+    assert!(rig.playing().same(&list[1]), "接着原来的顺序");
+
+    let group = "书".to_owned();
+    let track = extra[3].clone();
+    let status = rig.ask(Request::AddFavorite { track, group });
+    assert_eq!(status.favorites[0].group, "书");
+}
+
+#[test]
+fn queue_starts_when_nothing_is_playing() {
+    let rig = Rig::new("queue-idle");
+    let tracks = results(&rig, "长曲")[..1].to_vec();
+    rig.ask(Request::Enqueue {
+        tracks: tracks.clone(),
+    });
+    assert!(rig.playing().same(&tracks[0]));
+}
+
+#[test]
+fn sorting_by_views() {
+    let rig = Rig::new("sort");
+    results(&rig, "长");
+    assert_eq!(*rig.backend.sort.lock().unwrap(), Sort::Recommended);
+    let mut settings = rig.ask(Request::Status).settings;
+    settings.sort = Sort::Views;
+    rig.ask(Request::SetSettings { settings });
+    results(&rig, "长");
+    assert_eq!(*rig.backend.sort.lock().unwrap(), Sort::Views);
+}
+
+#[test]
+fn watching_retries_once() {
+    let rig = Rig::new("video-retry");
+    if !rig.ask(Request::Status).has_mpv {
+        return;
+    }
+    rig.fm("长挫");
+    rig.playing();
+    watch(&rig);
+    let status = rig.until("重试后出画面", |s| s.video == Some(Video::Playing));
+    assert_eq!(status.error, None);
+    let mut settings = status.settings;
+    settings.volume = 30;
+    rig.ask(Request::SetSettings { settings });
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(rig.ask(Request::Status).settings.volume, 30);
 }

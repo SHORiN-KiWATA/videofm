@@ -39,6 +39,9 @@ const RADIUS: f32 = 16.0;
 /// 窗口再宽，内容也只到这么宽。
 const MAX_CONTENT: f32 = 640.0;
 
+/// 指针停这么久才显示提示，掠过时不闪。
+const TOOLTIP_DELAY: Duration = Duration::from_millis(700);
+
 /// 改动之后这段时间里以界面上的为准，免得后台还没处理完就跳回去。
 const HOLD: Duration = Duration::from_millis(400);
 
@@ -48,6 +51,8 @@ enum Panel {
     Login(Source),
     Search,
     History,
+    Queue,
+    Disliked,
     Info,
     Favorites,
     Settings,
@@ -127,6 +132,7 @@ pub struct Gui {
     selecting: bool,
     selected: HashSet<TrackId>,
     hovered_row: Option<TrackId>,
+    hovered_cover: Option<TrackId>,
     renaming: Option<(String, String)>,
     pruned: Option<Vec<TrackId>>,
 }
@@ -152,6 +158,7 @@ impl App for Gui {
             false => ToastPosition::BottomCenter,
         });
         ui.set_toast_margin(cpui::Edges::all(14));
+        ui.set_tooltip_delay(TOOLTIP_DELAY);
 
         if ui.take_key(Key::Escape) {
             self.escape();
@@ -175,6 +182,9 @@ impl App for Gui {
             match top {
                 None => self.player(ui),
                 Some(panel) => {
+                    // 整个顶部都能拖动窗口，不只是标题那一行
+                    let bar = ui.row().absolute().top(0).left(0).right(0).h(60);
+                    bar.drag_window().children(|_| {});
                     let offset = (1.0 - shown) * 10.0;
                     let layer = ui
                         .column()
@@ -234,6 +244,7 @@ impl Gui {
             selecting: false,
             selected: HashSet::new(),
             hovered_row: None,
+            hovered_cover: None,
             renaming: None,
             pruned: None,
         }
@@ -389,7 +400,7 @@ impl Gui {
         change(&mut status.settings);
         if status.settings != before {
             let settings = status.settings.clone();
-            if settings.music_only != before.music_only {
+            if (settings.music_only, settings.sort) != (before.music_only, before.sort) {
                 // 已经列出的结果不再准确
                 self.found.close();
             }
@@ -410,7 +421,11 @@ impl Gui {
                 self.renaming = None;
                 self.hovered_row = None;
             }
-            Some(Panel::History | Panel::Search) => self.hovered_row = None,
+            Some(Panel::Search) => {
+                self.hovered_row = None;
+                self.found.picked = None;
+            }
+            Some(Panel::History | Panel::Queue) => self.hovered_row = None,
             Some(Panel::Login(_)) => {
                 self.qr = None;
                 self.send(Request::CancelLogin);
@@ -427,6 +442,8 @@ impl Gui {
         if self.selecting {
             self.selecting = false;
             self.selected.clear();
+        } else if self.panels.last() == Some(&Panel::Search) && self.found.picked.is_some() {
+            self.found.picked = None;
         } else if self.panels.last() != Some(&Panel::Onboarding) {
             self.close();
         }

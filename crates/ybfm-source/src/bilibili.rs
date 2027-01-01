@@ -1,16 +1,16 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::Agent;
-use ybfm_core::{Source, Track};
+use ybfm_core::{Sort, Source, Track};
 
 use crate::danmaku::{self, Comments, Rules};
 use crate::download::{self, Part, Progress};
-use crate::{Error, Stream, Video};
+use crate::{Error, Relay, Stream, Video};
 
 /// 1080p 的编号，更高的是大会员专享。
 const MAX_QUALITY: u64 = 80;
@@ -164,8 +164,19 @@ impl Bilibili {
         Ok(data["uname"].as_str().map(str::to_owned))
     }
 
-    /// 按相关度搜索，`music` 为只搜音乐区。
-    pub fn search(&self, query: &str, page: u32, music: bool) -> Result<Vec<Track>, Error> {
+    /// `music` 为只搜音乐区。
+    pub fn search(
+        &self,
+        query: &str,
+        page: u32,
+        music: bool,
+        sort: Sort,
+    ) -> Result<Vec<Track>, Error> {
+        let order = match sort {
+            Sort::Recommended => "totalrank",
+            Sort::Views => "click",
+            Sort::Newest => "pubdate",
+        };
         let data = self.get(
             "/web-interface/search/type",
             &[
@@ -175,7 +186,7 @@ impl Bilibili {
                 ("keyword", query),
                 ("page", &page.to_string()),
                 ("page_size", "50"),
-                ("order", "totalrank"),
+                ("order", order),
             ],
         )?;
         Ok(data["result"]
@@ -213,15 +224,17 @@ impl Bilibili {
         let cid = page["cid"].as_u64().ok_or_else(|| bad("该视频无法播放"))?;
         let play = self.streams(track, cid)?;
         let (best, audio) = pick_video(&play["dash"])?;
-        let url = address(best).ok_or_else(|| bad("该视频没有可用的画面"))?;
+        let parts = std::iter::once(best).chain(audio).map(part).collect();
+        let relay = Relay::open(parts, headers()).map_err(|e| bad(&e.to_string()))?;
         let side = |name| best[name].as_u64().unwrap_or(0) as u32;
         Ok(Video {
-            url,
-            audio: audio.and_then(address),
-            headers: headers(),
+            url: relay.url(0),
+            audio: audio.map(|_| relay.url(1)),
+            headers: Vec::new(),
             size: (side("width"), side("height")),
             duration: page["duration"].as_f64().unwrap_or(0.0),
             chat: view["aid"].as_u64().map(|aid| (cid, aid)),
+            relay: Some(Arc::new(relay)),
         })
     }
 
@@ -294,13 +307,14 @@ impl Bilibili {
         let pages = view["pages"].as_array().map_or(&[][..], Vec::as_slice);
         let cid = page["cid"].as_u64().ok_or_else(|| bad("该视频无法播放"))?;
         let play = self.streams(track, cid)?;
-        let (url, quality) =
+        let (urls, quality) =
             pick_audio(&play["dash"]).ok_or_else(|| bad("该视频没有可用的音频"))?;
         Ok(Stream {
-            url,
+            urls,
             headers: headers(),
             quality,
             description: view["desc"].as_str().unwrap_or_default().trim().to_owned(),
+            views: view["stat"]["view"].as_u64(),
             parts: match pages {
                 [] | [_] => Vec::new(),
                 pages => (pages.iter())
@@ -330,16 +344,16 @@ fn pick_video(dash: &Value) -> Result<(&Value, Option<&Value>), Error> {
     Ok((best, audio))
 }
 
-/// 主地址和备用地址。
 fn part(stream: &Value) -> Part {
-    let backup = stream["backupUrl"].as_array().into_iter().flatten();
-    let backup = backup.filter_map(|u| u.as_str().map(str::to_owned));
-    Part::new(address(stream).into_iter().chain(backup))
+    Part::new(addresses(stream))
 }
 
-fn address(stream: &Value) -> Option<String> {
-    let url = stream["baseUrl"].as_str().or(stream["base_url"].as_str())?;
-    Some(url.to_owned())
+/// 主地址和备用地址，内容相同。
+fn addresses(stream: &Value) -> Vec<String> {
+    let main = stream["baseUrl"].as_str().or(stream["base_url"].as_str());
+    let backup = (stream["backupUrl"].as_array()).or(stream["backup_url"].as_array());
+    let backup = backup.into_iter().flatten().filter_map(Value::as_str);
+    main.into_iter().chain(backup).map(str::to_owned).collect()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -363,16 +377,18 @@ fn bad(message: &str) -> Error {
 }
 
 /// 有无损就用无损，否则用码率最高的。
-fn pick_audio(dash: &Value) -> Option<(String, String)> {
-    if let Some(url) = address(&dash["flac"]["audio"]) {
-        return Some((url, "FLAC".into()));
+fn pick_audio(dash: &Value) -> Option<(Vec<String>, String)> {
+    let lossless = addresses(&dash["flac"]["audio"]);
+    if !lossless.is_empty() {
+        return Some((lossless, "FLAC".into()));
     }
     let best = dash["audio"]
         .as_array()?
         .iter()
         .max_by_key(|a| a["bandwidth"].as_u64())?;
     let kbps = best["bandwidth"].as_u64().unwrap_or(0) / 1000;
-    Some((address(best)?, format!("AAC {kbps} kbps")))
+    let urls = addresses(best);
+    (!urls.is_empty()).then(|| (urls, format!("AAC {kbps} kbps")))
 }
 
 fn parse_track(item: &Value) -> Option<Track> {

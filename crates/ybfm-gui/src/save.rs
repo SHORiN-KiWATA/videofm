@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use cpui::{
-    Color, CursorIcon, FileDialog, FileDialogOutcome, Font, IconName, Key, Rect, Tone, Ui,
+    Color, CursorIcon, FileDialog, FileDialogOutcome, Font, IconName, Key, Motion, Rect, Tone, Ui,
     accesskit::Role,
 };
-use ybfm_core::protocol::{DownloadState, Request, Status, Video, display};
+use ybfm_core::protocol::{DownloadState, Request, Status, TrackId, Video, display};
 use ybfm_core::{Track, files};
 
 use crate::draw::{self, Glyph};
@@ -63,6 +63,10 @@ impl Gui {
             Some(_) => "关闭视频，继续听",
             None => "看视频",
         };
+        let id = TrackId::from(track);
+        let hovered = self.hovered_cover.as_ref() == Some(&id);
+        let target = if hovered { 1.0 } else { 0.0 };
+        let shown = ui.animate_with(("cover", &id), target, Motion::new(0.16));
         let mut canvas = ui.canvas(w, h);
         if can_watch {
             let name = format!("{label} {}", track.title);
@@ -71,25 +75,28 @@ impl Gui {
         }
         let response = canvas.paint(|p| {
             let r = p.response();
-            let lit = r.hovered() || r.focus_ring() > 0.0;
-            if !can_watch || !lit && watching.is_none() {
+            let shown = shown.max(r.focus_ring());
+            if !can_watch || shown <= 0.0 && watching.is_none() {
                 return;
             }
-            p.rect(
-                Rect::new(0.0, 0.0, w, h),
-                Color::hex(0).alpha(if watching.is_some() { 0.55 } else { 0.28 }),
-            );
-            let side = if r.pressed() { size * 0.94 } else { size };
-            let area = Rect::new((w - side) / 2.0, (h - side) / 2.0, side, side);
-            if watching.is_none() || lit {
-                p.rounded(area, side / 2.0, Color::hex(0x0c0e12).alpha(0.66));
+            let shade = if watching.is_some() {
+                0.55
+            } else {
+                0.28 * shown
+            };
+            p.rect(Rect::new(0.0, 0.0, w, h), Color::hex(0).alpha(shade));
+            if shown > 0.0 {
+                let press = if r.pressed() { 0.94 } else { 1.0 };
+                let side = size * press * (0.8 + 0.2 * shown);
+                let area = Rect::new((w - side) / 2.0, (h - side) / 2.0, side, side);
+                p.rounded(area, side / 2.0, Color::hex(0x0c0e12).alpha(0.66 * shown));
                 let icon = side * 0.5;
                 let at = Rect::new((w - icon) / 2.0, (h - icon) / 2.0, icon, icon);
                 let glyph = match watching {
                     Some(_) => Glyph::Icon(IconName::Close),
                     None => Glyph::Play,
                 };
-                draw::glyph(p, glyph, at, WHITE);
+                draw::glyph(p, glyph, at, WHITE.alpha(shown));
             } else if w > 150.0 {
                 let text = match watching {
                     Some(Video::Opening) => "正在打开视频…",
@@ -100,6 +107,10 @@ impl Gui {
                 p.text(font, (x, h / 2.0 - 10.0), text, WHITE);
             }
         });
+        if response.hovered() != hovered {
+            self.hovered_cover = response.hovered().then_some(id);
+            ui.request_repaint();
+        }
         if response.hovered() && can_watch {
             ui.set_cursor(CursorIcon::Pointer);
         }

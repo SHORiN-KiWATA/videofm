@@ -3,7 +3,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 use serde_json::Value;
-use ybfm_core::{Source, Track};
+use ybfm_core::{Sort, Source, Track};
 
 use crate::download::{self, Progress};
 use crate::{Error, Stream, Video};
@@ -53,14 +53,14 @@ impl Youtube {
         *self.browser.lock().unwrap_or_else(|e| e.into_inner()) = browser;
     }
 
-    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    pub fn search(&self, query: &str, page: u32, sort: Sort) -> Result<Vec<Track>, Error> {
         let browser = self.browser();
         if browser.is_some()
-            && let Ok(list) = search(query, page, browser.as_deref())
+            && let Ok(list) = search(query, page, sort, browser.as_deref())
         {
             return Ok(list);
         }
-        search(query, page, None)
+        search(query, page, sort, None)
     }
 
     /// 取音频不需要登录，只有限制观看的视频才用，尽量少动用账号。
@@ -121,22 +121,63 @@ pub fn logged_in(browser: &str) -> Result<bool, Error> {
     }
 }
 
-fn search(query: &str, page: u32, browser: Option<&str>) -> Result<Vec<Track>, Error> {
+fn search(query: &str, page: u32, sort: Sort, browser: Option<&str>) -> Result<Vec<Track>, Error> {
     let end = page.max(1) * PAGE_SIZE;
-    let args = [
-        "--flat-playlist",
-        "--playlist-start",
-        &(end - PAGE_SIZE + 1).to_string(),
-        "--",
-        &format!("ytsearch{end}:{query}"),
-    ];
-    let data = run(&args, browser)?;
-    Ok(data["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(parse_track)
-        .collect())
+    let target = match sort {
+        Sort::Recommended => format!("ytsearch{end}:{query}"),
+        Sort::Views => results_page(query, "CAMSAhAB"),
+        Sort::Newest => return newest(query, page, browser),
+    };
+    let range = format!("{}:{end}", end - PAGE_SIZE + 1);
+    let data = run(&["--flat-playlist", "-I", &range, "--", &target], browser)?;
+    let entries = data["entries"].as_array().into_iter().flatten();
+    Ok(entries.filter_map(parse_track).collect())
+}
+
+/// 只看一周内、一个月内和一年内上传的视频。
+const RECENT: [&str; 3] = ["CAISBAgDEAE=", "CAISBAgEEAE=", "CAISBAgFEAE="];
+/// 近期的太少时，接着看更早的。
+const ENOUGH: usize = 10;
+
+/// 网站已经不支持按时间排序，只能按上传时间筛选，再自己排。每一页的时间范围更大。
+fn newest(query: &str, page: u32, browser: Option<&str>) -> Result<Vec<Track>, Error> {
+    let mut tracks: Vec<Track> = Vec::new();
+    for filter in RECENT.iter().skip(page.max(1) as usize - 1) {
+        let target = results_page(query, filter);
+        let range = format!("1:{PAGE_SIZE}");
+        let dates = "youtubetab:approximate_date";
+        let args = ["--flat-playlist", "--extractor-args", dates, "-I", &range];
+        let data = run(&[&args[..], &["--", &target]].concat(), browser)?;
+        let mut entries = data["entries"].as_array().cloned().unwrap_or_default();
+        entries.sort_by_key(|e| std::cmp::Reverse(e["timestamp"].as_i64().unwrap_or(0)));
+        for track in entries.iter().filter_map(parse_track) {
+            if !tracks.iter().any(|t| t.same(&track)) {
+                tracks.push(track);
+            }
+        }
+        if tracks.len() >= ENOUGH {
+            break;
+        }
+    }
+    Ok(tracks)
+}
+
+/// 网站的搜索页，`filter` 是排序方式加上“只看视频”。
+fn results_page(query: &str, filter: &str) -> String {
+    let (query, filter) = (encode(query), encode(filter));
+    format!("https://www.youtube.com/results?search_query={query}&sp={filter}")
+}
+
+/// 网址参数里的写法。
+fn encode(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => out.push(char::from(byte)),
+            _ => out += &format!("%{byte:02X}"),
+        }
+    }
+    out
 }
 
 fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
@@ -163,7 +204,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
         _ => "音频",
     };
     Ok(Stream {
-        url: url.to_owned(),
+        urls: vec![url.to_owned()],
         headers: data["http_headers"]
             .as_object()
             .into_iter()
@@ -179,6 +220,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
             .unwrap_or_default()
             .trim()
             .to_owned(),
+        views: data["view_count"].as_u64(),
         parts: Vec::new(),
     })
 }
@@ -205,6 +247,7 @@ fn video(track: &Track, browser: Option<&str>) -> Result<Video, Error> {
         size: (side("width"), side("height")),
         duration: data["duration"].as_f64().unwrap_or(0.0),
         chat: None,
+        relay: None,
     })
 }
 

@@ -1,14 +1,19 @@
 //! 连真实接口检查：cargo run -p ybfm-source --example probe -- 关键词
 use std::time::Instant;
-use ybfm_core::{Source, format_time};
+use ybfm_core::{Sort, Source, format_time};
 
 fn main() {
     let query = std::env::args().nth(1).unwrap_or_else(|| "lofi".into());
     let sources = ybfm_source::Sources::default();
+    let sort = match std::env::args().nth(2).as_deref() {
+        Some("views") => Sort::Views,
+        Some("newest") => Sort::Newest,
+        _ => Sort::Recommended,
+    };
     for source in [Source::Bilibili, Source::Youtube] {
         for page in [1, ybfm_source::MAX_PAGE] {
             let t = Instant::now();
-            match sources.search(source, &query, page, true) {
+            match sources.search(source, &query, page, true, sort) {
                 Ok(list) => {
                     println!(
                         "{} 第{page}页 {} 首 {:?}",
@@ -29,10 +34,10 @@ fn main() {
                     let t = Instant::now();
                     match sources.resolve(track) {
                         Ok(s) => println!(
-                            "  {} 简介{}字 直链{}字节 {:?}",
+                            "  {} 简介{}字 {}条线路 {:?}",
                             s.quality,
                             s.description.chars().count(),
-                            s.url.len(),
+                            s.urls.len(),
                             t.elapsed()
                         ),
                         Err(e) => println!("  解析失败 {e}"),

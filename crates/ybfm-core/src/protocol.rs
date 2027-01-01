@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Favorite, Settings, Source, Track};
+use crate::{Favorite, Settings, Sort, Source, Track};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -39,7 +39,7 @@ pub enum Request {
     ClearHistory,
     /// 标记或取消「不感兴趣」，标记的是当前歌曲时换下一首。
     SetDisliked {
-        track: TrackId,
+        track: Track,
         on: bool,
     },
     /// 开始登录，进度见 [`Status::login`]。Bilibili 是扫码；
@@ -55,6 +55,22 @@ pub enum Request {
     },
     /// 收藏或取消收藏当前歌曲。
     ToggleFavorite,
+    AddFavorite {
+        track: Track,
+        group: String,
+    },
+    /// 加入播放列表，已经在里面的不重复加。
+    Enqueue {
+        tracks: Vec<Track>,
+    },
+    /// 马上播放播放列表里的一个。
+    PlayQueued {
+        track: TrackId,
+    },
+    /// 移出播放列表，不指定则全部清空。
+    Dequeue {
+        track: Option<TrackId>,
+    },
     RemoveFavorites {
         tracks: Vec<TrackId>,
     },
@@ -74,6 +90,9 @@ pub enum Request {
         query: String,
         source: Source,
         page: u32,
+        /// 不指定则用设置里的默认方式。
+        #[serde(default)]
+        sort: Option<Sort>,
     },
     /// 从搜索结果的第 `index` 个开始，按顺序往下播放。
     PlayResults {
@@ -140,6 +159,8 @@ pub enum Push {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Details {
     pub quality: String,
+    #[serde(default)]
+    pub views: Option<u64>,
     pub description: String,
 }
 
@@ -251,15 +272,18 @@ pub struct Status {
     /// 当前歌曲是否已收藏。
     pub favorite: bool,
     pub favorites: Vec<Favorite>,
+    /// 播放列表，当前视频放完后依次播放，放过的会移出。
+    #[serde(default)]
+    pub queue: Vec<Track>,
     /// 搜索过的关键词，最近的在前。
     #[serde(default)]
     pub searches: Vec<String>,
     /// 播放过的歌，按播放先后排列，最近的在最后。
     #[serde(default)]
     pub played: Vec<Track>,
-    /// `played` 里标记为不感兴趣的。
+    /// 标记为不感兴趣的，最近的在最后。
     #[serde(default)]
-    pub disliked: Vec<TrackId>,
+    pub disliked: Vec<Track>,
     /// 正在看视频。
     #[serde(default)]
     pub video: Option<Video>,
@@ -297,6 +321,14 @@ impl Status {
             }
             _ => None,
         })
+    }
+
+    pub fn queued(&self, track: &Track) -> bool {
+        self.queue.iter().any(|t| t.same(track))
+    }
+
+    pub fn dislikes(&self, track: &Track) -> bool {
+        self.disliked.iter().any(|t| t.same(track))
     }
 
     pub fn account(&self, source: Source) -> Option<&str> {

@@ -36,15 +36,16 @@ pub enum Kind {
 }
 
 impl Layout {
-    pub fn open(client: &Client, url: &str, alive: impl Fn() -> bool) -> Result<Self, String> {
+    pub fn open(client: &Client, alive: impl Fn() -> bool) -> Result<Self, String> {
+        let url = client.main();
         let path = url.split('?').next().unwrap_or(url);
         let layout = if path.ends_with(".m3u8") {
-            let text = client.get(url, None, alive)?;
+            let text = client.get(None, None, alive)?;
             parse_playlist(&String::from_utf8_lossy(&text), url)
         } else {
             let mut size = HEAD;
             loop {
-                let head = client.get(url, Some(0..size), &alive)?;
+                let head = client.get(None, Some(0..size), &alive)?;
                 match parse_mp4(&head) {
                     Parsed::Done(layout) => break Some(layout),
                     Parsed::More(need) if need <= MAX_HEAD && head.len() as u64 == size => {

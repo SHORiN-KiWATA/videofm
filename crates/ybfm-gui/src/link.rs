@@ -10,9 +10,8 @@ use std::{fs, io};
 
 use crate::covers;
 use cpui::Waker;
-use ybfm_core::Source;
-use ybfm_core::Track;
 use ybfm_core::protocol::{Details, Push, Request, Response, Status, TrackId};
+use ybfm_core::{Sort, Source, Track};
 use ybfm_ipc::Connection;
 
 /// 连接后台的方法，必要时会启动它。
@@ -185,11 +184,12 @@ impl Link {
         });
     }
 
-    pub fn search(&self, serial: u64, query: String, source: Source, page: u32) {
+    pub fn search(&self, serial: u64, query: String, source: Source, page: u32, sort: Sort) {
         let request = Request::Search {
             query,
             source,
             page,
+            sort: Some(sort),
         };
         self.ask(request, move |response| {
             let result = match response {
