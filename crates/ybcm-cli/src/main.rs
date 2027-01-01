@@ -45,7 +45,7 @@ COMMANDS:
   queue [list|remove|move|clear] Manage candidate playlist
   mode [sequential|loop|single|shuffle] Get or set play mode
   radio [start [query]|stop|status] Start/stop continuous random radio [--source yt|bili|all]
-  daemon [status|start|stop]    Manage background daemon
+  daemon [status|start|stop|restart] Manage background daemon
 
 GLOBAL OPTIONS:
   --json                        Output structured JSON
@@ -606,8 +606,26 @@ fn cmd_daemon(paths: &AppPaths, args: &[String], json_mode: bool) -> Result<(), 
             }
             send_and_print(paths, DaemonRequest::Shutdown, false, json_mode)
         }
+        "restart" => {
+            if client::is_daemon_running(paths) {
+                let _ = client::send_once(paths, &DaemonRequest::Shutdown);
+                for _ in 0..30 {
+                    if !client::is_daemon_running(paths) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            client::spawn_daemon(paths)?;
+            if json_mode {
+                println!("{}", json!({ "ok": true, "message": "daemon restarted" }));
+            } else {
+                println!("Daemon restarted.");
+            }
+            Ok(())
+        }
         other => Err(format!(
-            "unknown daemon subcommand '{other}'; expected status, start, or stop"
+            "unknown daemon subcommand '{other}'; expected status, start, stop, or restart"
         )),
     }
 }

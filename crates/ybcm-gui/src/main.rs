@@ -133,6 +133,7 @@ struct App {
     covers: CoverLoader,
     polled: Arc<Mutex<PolledSnapshot>>,
     polled_dirty: Arc<AtomicBool>,
+    poll_now: Arc<AtomicBool>,
 }
 
 impl App {
@@ -166,6 +167,7 @@ impl App {
                 queue: Vec::new(),
             })),
             polled_dirty: Arc::new(AtomicBool::new(true)),
+            poll_now: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -239,11 +241,12 @@ impl App {
 
         let Some(target) = clicked else { return };
         let paths = self.paths.clone();
+        let poll_now = Arc::clone(&self.poll_now);
 
         match target {
-            HitTarget::Prev => send_async(paths, DaemonRequest::Prev, true),
-            HitTarget::Toggle => send_async(paths, DaemonRequest::Toggle, true),
-            HitTarget::Next => send_async(paths, DaemonRequest::Next, true),
+            HitTarget::Prev => send_async(paths, DaemonRequest::Prev, true, poll_now),
+            HitTarget::Toggle => send_async(paths, DaemonRequest::Toggle, true, poll_now),
+            HitTarget::Next => send_async(paths, DaemonRequest::Next, true, poll_now),
             HitTarget::Mode => {
                 let next_mode = self
                     .ui
@@ -257,20 +260,22 @@ impl App {
                         mode: Some(next_mode),
                     },
                     true,
+                    poll_now,
                 );
             }
             HitTarget::Radio => {
                 let radio_on = self.ui.status.as_ref().is_some_and(|s| s.radio.enabled);
                 if radio_on {
-                    send_async(paths, DaemonRequest::RadioStop, false);
+                    send_async(paths, DaemonRequest::RadioStop, false, poll_now);
                 } else {
                     // Spawn `ybcm radio` CLI so it fetches a fresh random seed pool cleanly
                     thread::spawn(move || {
                         let _ = std::process::Command::new("ybcm").arg("radio").status();
+                        poll_now.store(true, Ordering::SeqCst);
                     });
                 }
             }
-            HitTarget::ClearQueue => send_async(paths, DaemonRequest::QueueClear, true),
+            HitTarget::ClearQueue => send_async(paths, DaemonRequest::QueueClear, true, poll_now),
             HitTarget::SeekBar(r) => {
                 let ratio = ((x - r.x) / r.w).clamp(0.0, 1.0) as f64;
                 if let Some(dur) = self.ui.status.as_ref().and_then(|s| s.duration_sec)
@@ -283,6 +288,7 @@ impl App {
                             relative: false,
                         },
                         false,
+                        poll_now,
                     );
                 }
             }
@@ -296,6 +302,7 @@ impl App {
                         relative: false,
                     },
                     true,
+                    poll_now,
                 );
             }
             HitTarget::QueueRow(idx) => {
@@ -306,15 +313,17 @@ impl App {
                         index: Some(idx),
                     },
                     true,
+                    poll_now,
                 );
             }
         }
     }
 }
 
-fn send_async(paths: AppPaths, req: DaemonRequest, auto_start: bool) {
+fn send_async(paths: AppPaths, req: DaemonRequest, auto_start: bool, poll_now: Arc<AtomicBool>) {
     thread::spawn(move || {
         let _ = client::send_request(&paths, &req, auto_start);
+        poll_now.store(true, Ordering::SeqCst);
     });
 }
 
@@ -322,26 +331,45 @@ fn spawn_daemon_poller(
     paths: AppPaths,
     polled: Arc<Mutex<PolledSnapshot>>,
     dirty: Arc<AtomicBool>,
+    poll_now: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         let mut last_rev = u64::MAX;
         let mut last_pos_bucket: i64 = -1;
         let mut last_connected = false;
+        let mut last_state_tag: u8 = 255;
+        let mut last_vol: u32 = u32::MAX;
+        let mut last_qlen: usize = usize::MAX;
 
         while !stop.load(Ordering::Relaxed) {
-            match client::send_once(&paths, &DaemonRequest::FullState) {
+            let res = match client::send_once(&paths, &DaemonRequest::FullState) {
+                Ok(r) if r.ok => Ok(r),
+                // Fallback for older daemon versions without `full_state`
+                _ => client::send_once(&paths, &DaemonRequest::QueueList),
+            };
+
+            match res {
                 Ok(resp) if resp.ok => {
                     let st = resp.status;
                     let q = resp.queue.unwrap_or_default();
                     let rev = st.as_ref().map(|s| s.revision).unwrap_or(0);
+                    let vol = st.as_ref().map(|s| s.volume).unwrap_or(0);
+                    let qlen = q.len();
+                    let state_tag = st.as_ref().map(|s| s.state as u8).unwrap_or(254);
                     let pos_bucket = st
                         .as_ref()
                         .and_then(|s| s.position_sec)
                         .map(|p| (p * 4.0) as i64)
                         .unwrap_or(-1);
 
-                    if !last_connected || rev != last_rev || pos_bucket != last_pos_bucket {
+                    if !last_connected
+                        || rev != last_rev
+                        || pos_bucket != last_pos_bucket
+                        || state_tag != last_state_tag
+                        || vol != last_vol
+                        || qlen != last_qlen
+                    {
                         if let Ok(mut g) = polled.lock() {
                             g.connected = true;
                             g.status = st;
@@ -351,6 +379,9 @@ fn spawn_daemon_poller(
                         last_connected = true;
                         last_rev = rev;
                         last_pos_bucket = pos_bucket;
+                        last_state_tag = state_tag;
+                        last_vol = vol;
+                        last_qlen = qlen;
                     }
                 }
                 _ => {
@@ -365,7 +396,12 @@ fn spawn_daemon_poller(
                     }
                 }
             }
-            thread::sleep(Duration::from_millis(220));
+            for _ in 0..11 {
+                if stop.load(Ordering::Relaxed) || poll_now.swap(false, Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     });
 }
@@ -425,6 +461,7 @@ fn main() {
         paths,
         Arc::clone(&app.polled),
         Arc::clone(&app.polled_dirty),
+        Arc::clone(&app.poll_now),
         Arc::clone(&stop_poller),
     );
 
