@@ -12,6 +12,7 @@ use std::time::Duration;
 use ureq::Agent;
 
 use crate::download::{Part, fetch};
+use crate::hls;
 
 /// 跳转后第一段取小一点，早些出画面，之后逐段加倍。
 const FIRST: u64 = 256 * 1024;
@@ -24,6 +25,8 @@ struct Shared {
     headers: Vec<(String, String)>,
     agent: Agent,
     closed: AtomicBool,
+    /// 转发的是 HLS 直播，内容是播放列表的地址。
+    live: Option<String>,
 }
 
 /// 丢弃时停止转发。
@@ -40,6 +43,18 @@ impl std::fmt::Debug for Relay {
 
 impl Relay {
     pub(crate) fn open(parts: Vec<Part>, headers: Vec<(String, String)>) -> io::Result<Self> {
+        Self::start(parts, headers, None)
+    }
+
+    pub(crate) fn open_live(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
+        Self::start(Vec::new(), headers, Some(url))
+    }
+
+    fn start(
+        parts: Vec<Part>,
+        headers: Vec<(String, String)>,
+        live: Option<String>,
+    ) -> io::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let address = listener.local_addr()?;
         let config = Agent::config_builder().timeout_connect(Some(Duration::from_secs(4)));
@@ -48,6 +63,7 @@ impl Relay {
             headers,
             agent: config.build().into(),
             closed: AtomicBool::new(false),
+            live,
         });
         let server = shared.clone();
         thread::spawn(move || {
@@ -100,6 +116,10 @@ fn read_request(stream: &TcpStream) -> Option<Wanted> {
 
 fn serve(mut stream: TcpStream, shared: &Shared) -> Option<()> {
     let (index, range) = read_request(&stream)?;
+    if let Some(url) = &shared.live {
+        let alive = || !shared.closed.load(Ordering::Relaxed);
+        return hls::serve(&mut stream, &shared.agent, &shared.headers, url, &alive);
+    }
     let part = shared.parts.get(index)?;
     let (mut at, last) = range.unwrap_or((0, None));
     let alive = |_| !shared.closed.load(Ordering::Relaxed);

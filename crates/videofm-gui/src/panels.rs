@@ -6,7 +6,7 @@ use cpui::{
     Align, Color, Container, CursorIcon, FillRule, Font, IconName, Key, Path, Rect, Sizing,
     StrokeStyle, Tone, Ui, accesskit::Role,
 };
-use videofm_core::protocol::{Mode, Request, TrackId};
+use videofm_core::protocol::{Mode, Request, Status, TrackId};
 use videofm_core::{
     Appearance, Danmaku, EndBehavior, FavMode, FavScope, Favorite, Level, Sort, Source, Track,
     format_date, format_time,
@@ -35,6 +35,24 @@ enum Tool {
 enum RowAct {
     Play,
     Remove,
+}
+
+/// 列表面板里的内容。
+#[derive(Clone)]
+pub(crate) struct Lists {
+    queue: Vec<Track>,
+    favorites: Vec<Favorite>,
+    played: Vec<Track>,
+}
+
+impl From<&Status> for Lists {
+    fn from(status: &Status) -> Self {
+        Self {
+            queue: status.queue.clone(),
+            favorites: status.favorites.clone(),
+            played: status.played.clone(),
+        }
+    }
 }
 
 impl Gui {
@@ -448,7 +466,7 @@ impl Gui {
 
     fn history(&mut self, ui: &mut Ui<'_>) {
         // 最近播放的在最上面
-        let mut played = self.status().played.clone();
+        let Lists { mut played, .. } = self.lists(ui);
         played.reverse();
         if played.is_empty() {
             ui.column().fill().pb(60).center().children(|ui| {
@@ -477,6 +495,13 @@ impl Gui {
         let look = self.look;
         let mut action = None;
         let id = TrackId::from(track);
+        if let Some(start) = self.sliding.get(&id).copied() {
+            let cover = self.covers().get(track, Size::Thumb, false);
+            slide_out(ui, start, 54.0, |ui| {
+                track_row(ui).children(|ui| song_cell(ui, &look, track, cover, false, |_| {}));
+            });
+            return;
+        }
         let status = self.status();
         let current = status.track.as_ref().is_some_and(|t| t.same(track));
         let disliked = status.dislikes(track);
@@ -513,8 +538,18 @@ impl Gui {
                     let (track, on) = (track.clone(), !disliked);
                     self.send(Request::SetDisliked { track, on });
                 }
+                let mut remove = small(IconName::Close, "从播放历史中删除");
+                remove.lit = look.danger;
+                let remove = remove.show(ui, &look);
+                if activated(ui, &remove) {
+                    self.slide(ui, id.clone());
+                    self.send(Request::RemoveHistory { track: id.clone() });
+                }
             });
         });
+        if self.sliding.contains_key(&id) {
+            return;
+        }
         if row.hovered() != hovered {
             self.hovered_row = row.hovered().then(|| id.clone());
             ui.request_repaint();
@@ -539,7 +574,7 @@ impl Gui {
     // ---- 播放列表和不感兴趣列表 ----
 
     fn queue(&mut self, ui: &mut Ui<'_>) {
-        let (queue, _) = self.library_lists(ui);
+        let Lists { queue, .. } = self.lists(ui);
         if queue.is_empty() {
             self.selecting = false;
             empty(ui, "播放列表为空", "在搜索结果中点击“加入播放列表”");
@@ -623,7 +658,7 @@ impl Gui {
     // ---- 收藏列表 ----
 
     fn favorites(&mut self, ui: &mut Ui<'_>) {
-        let (_, favorites) = self.library_lists(ui);
+        let Lists { favorites, .. } = self.lists(ui);
         if favorites.is_empty() {
             self.selecting = false;
             empty(ui, "暂无收藏", "收藏的视频会按搜索关键词自动分组");
@@ -746,8 +781,8 @@ impl Gui {
         })
     }
 
-    /// 要画的播放列表和收藏列表。有行在滑出时还是移出之前的样子。
-    fn library_lists(&mut self, ui: &mut Ui<'_>) -> (Vec<Track>, Vec<Favorite>) {
+    /// 要画的各个列表。有行在滑出时还是移出之前的样子。
+    fn lists(&mut self, ui: &mut Ui<'_>) -> Lists {
         let now = ui.elapsed().as_secs_f32();
         if let Some(lists) = &self.frozen {
             if self.sliding.values().any(|t| now - t < SLIDE + CLOSE_UP) {
@@ -757,14 +792,12 @@ impl Gui {
             self.sliding.clear();
             self.frozen = None;
         }
-        let status = self.status();
-        (status.queue.clone(), status.favorites.clone())
+        Lists::from(self.status())
     }
 
     fn slide(&mut self, ui: &mut Ui<'_>, id: TrackId) {
         if self.frozen.is_none() {
-            let status = self.status();
-            self.frozen = Some((status.queue.clone(), status.favorites.clone()));
+            self.frozen = Some(Lists::from(self.status()));
         }
         self.sliding.insert(id, ui.elapsed().as_secs_f32());
         self.hovered_row = None;
@@ -1066,7 +1099,7 @@ impl Gui {
                             .aria_label("保存时不再询问");
                     });
                 });
-                if has_mpv && s.watch && s.bilibili {
+                if has_mpv && s.watch && (s.bilibili || s.bili_live) {
                     section(ui, &look, "弹幕", |ui, rows| {
                         danmaku_settings(ui, &look, rows, &mut s.danmaku);
                     });
@@ -1308,7 +1341,7 @@ fn tabs<T: Copy + PartialEq, const N: usize>(
 }
 
 fn danmaku_settings(ui: &mut Ui<'_>, look: &Look, rows: &mut Rows, d: &mut Danmaku) {
-    let tip = "看 Bilibili 视频时显示弹幕。";
+    let tip = "看 Bilibili 视频和直播时显示弹幕。";
     rows.setting(ui, "显示弹幕", tip, |ui| {
         ui.switch(&mut d.on, "").aria_label("显示弹幕");
     });

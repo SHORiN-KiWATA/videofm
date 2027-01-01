@@ -36,6 +36,10 @@ pub enum Request {
     PlayHistory {
         track: TrackId,
     },
+    /// 从播放历史中删除一条。
+    RemoveHistory {
+        track: TrackId,
+    },
     ClearHistory,
     /// 标记或取消「不感兴趣」，标记的是当前歌曲时换下一首。
     SetDisliked {
@@ -318,7 +322,25 @@ pub struct Status {
     pub error: Option<String>,
 }
 
+/// 没有开播时的错误，内容固定，供界面分辨。
+pub const OFFLINE: &str = "直播间未开播";
+/// 听着的时候下播了。
+pub const ENDED: &str = "直播已结束";
+
 impl Status {
+    /// 停在没有开播的直播间时，返回要显示的说明。
+    pub fn offline(&self) -> Option<&'static str> {
+        let idle = matches!(self.playback, Playback::Paused | Playback::Stopped);
+        if !idle || self.video.is_some() || !self.track.as_ref().is_some_and(Track::is_live) {
+            return None;
+        }
+        match self.error.as_deref()? {
+            OFFLINE => Some("未开播"),
+            ENDED => Some("直播已结束"),
+            _ => None,
+        }
+    }
+
     pub fn can_watch(&self) -> bool {
         self.has_mpv && self.settings.watch
     }

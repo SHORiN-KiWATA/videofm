@@ -45,7 +45,7 @@ const HELP: &str = "\
   dislike          不感兴趣：换下一首，以后不再播放
   disliked [remove <编号>]
                    查看不感兴趣列表，或取消其中一个
-  played [play <编号>|clear]
+  played [play <编号>|remove <编号>|clear]
                    查看播放历史、从历史播放或清空
   history [clear]  查看或清空搜索历史
   set [名称 值]    查看或修改设置
@@ -178,6 +178,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("queue", rest) => cli.queue(rest),
         ("played", []) => cli.played(),
         ("played", ["clear"]) => cli.act(Request::ClearHistory, |_| done("已清空")),
+        ("played", ["remove", number]) => cli.remove_history(number),
         ("played", ["play", number]) => cli.play_history(number),
         ("login", [] | ["bilibili"]) => cli.login(Source::Bilibili, None),
         ("login", ["youtube"]) => cli.login(Source::Youtube, None),
@@ -522,6 +523,15 @@ impl Cli {
         self.play(Request::PlayHistory {
             track: track.into(),
         })
+    }
+
+    fn remove_history(&self, number: &str) -> Outcome {
+        let played = (self.ask(&mut service::connect(&self.paths)?, &Request::Status)?).played;
+        let track = pick(played.iter().rev(), number)?;
+        let request = Request::RemoveHistory {
+            track: track.into(),
+        };
+        self.act(request, |_| (format!("已删除：{}", track.title), json!({})))
     }
 
     fn logout(&self, source: Source) -> Outcome {

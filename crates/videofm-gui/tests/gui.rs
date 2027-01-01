@@ -744,6 +744,11 @@ fn history() {
     t.run(300);
     t.sent(&["play_history", "b4"]);
     t.click("播放历史");
+    t.ui.move_to((song.x + 20.0, song.y + 12.0));
+    t.run(200);
+    t.click("从播放历史中删除");
+    t.sent(&["remove_history"]);
+    t.run(600);
     t.click("清空");
     t.sent(&["clear_history"]);
 }
@@ -1034,6 +1039,23 @@ fn listens_to_live_rooms() {
     assert!(t.has("已听 00:54"), "没有显示时长");
     assert!(t.ui.find(Role::Slider, "播放进度").is_none());
     t.shot("live-player");
+    {
+        let status = &mut t.fake.lock().unwrap().status;
+        status.playback = Playback::Paused;
+        status.error = Some(videofm_core::protocol::OFFLINE.into());
+        status.position = 0.0;
+    }
+    t.run(400);
+    t.shot("live-offline");
+    assert!(t.has("Bili 直播 · 未开播"));
+    assert!(!t.has("直播间未开播"), "不弹通知");
+    {
+        let status = &mut t.fake.lock().unwrap().status;
+        status.playback = Playback::Playing;
+        status.error = None;
+    }
+    t.run(400);
+    assert!(t.has("Bili 直播") && !t.has("未开播"));
     t.ui.secondary_click(Role::Button, "看直播 影之刃零 1-1");
     t.run(300);
     assert!(t.ui.find(Role::MenuItem, "下载视频").is_none());

@@ -3,10 +3,10 @@
 use std::fmt::Write;
 
 use videofm_core::{Danmaku, Level};
-use videofm_source::{Comment, Comments, Kind};
+use videofm_source::{Comment, Comments, Kind, Rules};
 
 /// 画布的高，宽按视频的比例算。
-const HEIGHT: f64 = 1080.0;
+pub(crate) const HEIGHT: f64 = 1080.0;
 const FONT: f64 = 42.0;
 /// 网站的标准字号。
 const SITE_FONT: f64 = 25.0;
@@ -22,33 +22,170 @@ struct Last {
     width: f64,
 }
 
+/// 一条排好位置的弹幕。
+#[derive(Debug, Clone)]
+pub(crate) struct Placed {
+    pub at: f64,
+    pub end: f64,
+    path: Path,
+    size: f64,
+    /// 颜色和文字，已经是 ASS 的写法。
+    body: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    /// 从右边缘移到 `to`。
+    Scroll {
+        to: f64,
+        y: f64,
+    },
+    Top(f64),
+    Bottom(f64),
+}
+
+/// 依次给弹幕找位置。
+pub(crate) struct Layout {
+    style: Danmaku,
+    width: f64,
+    font: f64,
+    duration: f64,
+    line: f64,
+    scrolling: Vec<Option<Last>>,
+    top: Vec<f64>,
+    bottom: Vec<f64>,
+}
+
+impl Layout {
+    /// `ratio` 是画面的宽高比。
+    pub fn new(style: &Danmaku, ratio: f64) -> Self {
+        let width = (HEIGHT * ratio).round();
+        // 竖屏的视频窄，字也要小一些
+        let scale = (width / HEIGHT).clamp(0.6, 1.0);
+        let font = FONT
+            * scale
+            * match style.size {
+                Level::Low => 0.75,
+                Level::Normal => 1.0,
+                Level::High => 1.35,
+            };
+        let line = font * 1.25;
+        let area = HEIGHT * f64::from(style.area.clamp(25, 100)) / 100.0;
+        let rows = ((area / line) as usize).max(1);
+        Self {
+            style: style.clone(),
+            width,
+            font,
+            duration: match style.speed {
+                Level::Low => 13.0,
+                Level::Normal => 9.0,
+                Level::High => 6.0,
+            },
+            line,
+            scrolling: vec![None; rows],
+            top: vec![0.0; rows],
+            bottom: vec![0.0; rows],
+        }
+    }
+
+    /// ASS 里 0 是不透明，FF 是全透明。
+    fn alpha(&self) -> u32 {
+        255 - (f64::from(self.style.opacity.min(100)) * 2.55).round() as u32
+    }
+
+    fn outline(&self) -> f64 {
+        self.font / 24.0
+    }
+
+    /// 要按出现的先后传入。屏蔽的和放不下的没有位置，不叠在一起。
+    pub fn place(&mut self, comment: &Comment, rules: &Rules) -> Option<Placed> {
+        let hidden = match comment.kind {
+            Kind::Scroll => false,
+            Kind::Top => self.style.hide_top,
+            Kind::Bottom => self.style.hide_bottom,
+        };
+        if hidden || self.style.site_rules && !rules.allow(comment) {
+            return None;
+        }
+        let size = self.font * (f64::from(comment.size) / SITE_FONT).clamp(0.7, 1.45);
+        let wide = measure(&comment.text) * size;
+        let (at, width, duration) = (comment.at, self.width, self.duration);
+        let (end, path) = match comment.kind {
+            Kind::Scroll => {
+                let gap = GAP * self.font;
+                let free = |last: &Option<Last>| {
+                    last.is_none_or(|l| {
+                        let entered = l.at + (l.width + gap) / (width + l.width) * duration;
+                        // 长的走得快，不能追上前面那条
+                        let reaches = at + width / (width + wide) * duration;
+                        at >= entered && reaches >= l.at + duration
+                    })
+                };
+                let row = self.scrolling.iter().position(free)?;
+                self.scrolling[row] = Some(Last { at, width: wide });
+                let y = row as f64 * self.line + (self.line - size) / 2.0;
+                (at + duration, Path::Scroll { to: -wide, y })
+            }
+            Kind::Top | Kind::Bottom => {
+                let rows = match comment.kind {
+                    Kind::Top => &mut self.top,
+                    _ => &mut self.bottom,
+                };
+                let row = rows.iter().position(|free| *free <= at)?;
+                rows[row] = at + FIXED;
+                let y = row as f64 * self.line;
+                let path = match comment.kind {
+                    Kind::Top => Path::Top(y),
+                    _ => Path::Bottom(HEIGHT - y),
+                };
+                (at + FIXED, path)
+            }
+        };
+        Some(Placed {
+            at,
+            end,
+            path,
+            size,
+            body: format!("{}}}{}", color(comment), escape(&comment.text)),
+        })
+    }
+
+    /// 第 `now` 秒的画面，每行一条，用于直接画在画面上。
+    pub fn frame<'a>(&self, now: f64, placed: impl Iterator<Item = &'a Placed>) -> String {
+        let mut out = String::new();
+        let (alpha, outline) = (self.alpha(), self.outline());
+        for p in placed.filter(|p| p.at <= now && now < p.end) {
+            let middle = self.width / 2.0;
+            let place = match p.path {
+                Path::Scroll { to, y } => {
+                    let done = (now - p.at) / (p.end - p.at);
+                    let x = self.width + (to - self.width) * done;
+                    format!("\\an7\\pos({x:.1},{y:.0})")
+                }
+                Path::Top(y) => format!("\\an8\\pos({middle:.0},{y:.0})"),
+                Path::Bottom(y) => format!("\\an2\\pos({middle:.0},{y:.0})"),
+            };
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = write!(
+                out,
+                "{{{place}\\q2\\fnsans-serif\\b1\\fs{:.0}\\bord{outline:.1}\\shad0\\c&HFFFFFF&\\3c&H000000&\\1a&H{alpha:02X}&\\3a&H{alpha:02X}&{}",
+                p.size, p.body,
+            );
+        }
+        out
+    }
+}
+
 /// `size` 是视频的宽高。
 pub fn subtitles(comments: &Comments, style: &Danmaku, size: (u32, u32)) -> String {
     let ratio = match size {
         (0, _) | (_, 0) => 16.0 / 9.0,
         (w, h) => f64::from(w) / f64::from(h),
     };
-    let width = (HEIGHT * ratio).round();
-    // 竖屏的视频窄，字也要小一些
-    let scale = (width / HEIGHT).clamp(0.6, 1.0);
-    let font = FONT
-        * scale
-        * match style.size {
-            Level::Low => 0.75,
-            Level::Normal => 1.0,
-            Level::High => 1.35,
-        };
-    let duration = match style.speed {
-        Level::Low => 13.0,
-        Level::Normal => 9.0,
-        Level::High => 6.0,
-    };
-    let line = font * 1.25;
-    let area = HEIGHT * f64::from(style.area.clamp(25, 100)) / 100.0;
-    let rows = ((area / line) as usize).max(1);
-    // ASS 里 0 是不透明，FF 是全透明
-    let alpha = 255 - (f64::from(style.opacity.min(100)) * 2.55).round() as u32;
-
+    let mut layout = Layout::new(style, ratio);
+    let (width, font, alpha) = (layout.width, layout.font, layout.alpha());
     let mut out = format!(
         "[Script Info]\nScriptType: v4.00+\nPlayResX: {width}\nPlayResY: {HEIGHT}\n\
          WrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\n\
@@ -59,69 +196,24 @@ pub fn subtitles(comments: &Comments, style: &Danmaku, size: (u32, u32)) -> Stri
          &H{alpha:02X}000000,&HFF000000,1,0,0,0,100,100,0,0,1,{outline:.1},0,7,0,0,0,1\n\n\
          [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, \
          Effect, Text\n",
-        outline = font / 24.0,
+        outline = layout.outline(),
     );
-    let mut scrolling: Vec<Option<Last>> = vec![None; rows];
-    let (mut top, mut bottom) = (vec![0.0; rows], vec![0.0; rows]);
     for comment in &comments.list {
-        let hidden = match comment.kind {
-            Kind::Scroll => false,
-            Kind::Top => style.hide_top,
-            Kind::Bottom => style.hide_bottom,
-        };
-        if hidden || style.site_rules && !comments.rules.allow(comment) {
+        let Some(p) = layout.place(comment, &comments.rules) else {
             continue;
-        }
-        let size = font * (f64::from(comment.size) / SITE_FONT).clamp(0.7, 1.45);
-        let wide = measure(&comment.text) * size;
-        let at = comment.at;
-        // 放不下的就不显示，不叠在一起
-        let (end, place) = match comment.kind {
-            Kind::Scroll => {
-                let gap = GAP * font;
-                let free = |last: &Option<Last>| {
-                    last.is_none_or(|l| {
-                        let entered = l.at + (l.width + gap) / (width + l.width) * duration;
-                        // 长的走得快，不能追上前面那条
-                        let reaches = at + width / (width + wide) * duration;
-                        at >= entered && reaches >= l.at + duration
-                    })
-                };
-                let Some(row) = scrolling.iter().position(free) else {
-                    continue;
-                };
-                scrolling[row] = Some(Last { at, width: wide });
-                let y = row as f64 * line + (line - size) / 2.0;
-                let place = format!("\\move({width},{y:.0},{:.0},{y:.0})", -wide);
-                (at + duration, place)
-            }
-            Kind::Top | Kind::Bottom => {
-                let rows = match comment.kind {
-                    Kind::Top => &mut top,
-                    _ => &mut bottom,
-                };
-                let Some(row) = rows.iter().position(|free| *free <= at) else {
-                    continue;
-                };
-                rows[row] = at + FIXED;
-                let (x, y) = (width / 2.0, row as f64 * line);
-                let place = match comment.kind {
-                    Kind::Top => format!("\\an8\\pos({x:.0},{y:.0})"),
-                    _ => format!("\\an2\\pos({x:.0},{:.0})", HEIGHT - y),
-                };
-                (at + FIXED, place)
-            }
         };
-        let _ = write!(
-            out,
-            "Dialogue: 0,{},{},D,,0,0,0,,{{{place}",
-            time(at),
-            time(end)
-        );
-        if (size - font).abs() > 0.5 {
-            let _ = write!(out, "\\fs{size:.0}");
+        let middle = width / 2.0;
+        let place = match p.path {
+            Path::Scroll { to, y } => format!("\\move({width},{y:.0},{to:.0},{y:.0})"),
+            Path::Top(y) => format!("\\an8\\pos({middle:.0},{y:.0})"),
+            Path::Bottom(y) => format!("\\an2\\pos({middle:.0},{y:.0})"),
+        };
+        let (start, end) = (time(p.at), time(p.end));
+        let _ = write!(out, "Dialogue: 0,{start},{end},D,,0,0,0,,{{{place}");
+        if (p.size - font).abs() > 0.5 {
+            let _ = write!(out, "\\fs{:.0}", p.size);
         }
-        let _ = writeln!(out, "{}}}{}", color(comment), escape(&comment.text));
+        let _ = writeln!(out, "{}", p.body);
     }
     out
 }
@@ -166,7 +258,6 @@ fn time(seconds: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use videofm_source::Rules;
 
     fn comment(at: f64, kind: Kind, text: &str) -> Comment {
         Comment {

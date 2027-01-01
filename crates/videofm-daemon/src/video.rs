@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use videofm_core::Danmaku;
 use videofm_core::protocol::{self, Download};
 use videofm_source::{Comments, Video};
-use videofm_video::{Event, Options, Window};
+use videofm_video::{Chat, Event, Options, Window};
 
 /// 直播至少看了这么久，断流后才重新打开。
 const REOPEN_AFTER: Duration = Duration::from_secs(10);
@@ -26,6 +26,8 @@ pub struct Watching {
     opened: Instant,
     size: (u32, u32),
     comments: Option<Comments>,
+    /// 直播的弹幕，接收的一方发现它没了就停下。
+    chat: Option<Arc<Chat>>,
     /// 弹幕文件，已经交给 mpv 时才有。
     file: Option<PathBuf>,
 }
@@ -42,8 +44,13 @@ impl Watching {
             opened: Instant::now(),
             size: (0, 0),
             comments: None,
+            chat: None,
             file: None,
         }
+    }
+
+    pub fn start_chat(&mut self, style: &Danmaku) -> Arc<Chat> {
+        self.chat.insert(Arc::new(Chat::new(style))).clone()
     }
 
     pub fn position(&self) -> f64 {
@@ -67,6 +74,7 @@ impl Watching {
             muted,
             display: &self.display,
             hidden,
+            chat: self.chat.clone(),
         };
         self.window = Some(Window::open(video, &options, events)?);
         Ok(())
@@ -111,6 +119,9 @@ impl Watching {
 
     /// 显示弹幕，或者换成新的样式。画面和弹幕都准备好之后才有效果。
     pub fn show_comments(&mut self, style: &Danmaku) {
+        if let Some(window) = &self.window {
+            window.restyle_chat(style);
+        }
         let (Some(window), Some(comments)) = (&self.window, &self.comments) else {
             return;
         };

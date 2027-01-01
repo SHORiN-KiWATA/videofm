@@ -23,7 +23,7 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm download         下载当前视频（MP4，最高 1080p）到下载目录，也可以写保存路径
     videofm dislike          不感兴趣：换下一首，以后搜到也不再播放
     videofm disliked         不感兴趣列表；disliked remove 2 取消第 2 个
-    videofm played           播放历史，最近的在最前；played play 3 播放第 3 首，played clear 清空
+    videofm played           播放历史，最近的在最前；played play 3 播放第 3 首，played remove 3 删除第 3 条，played clear 清空
     videofm history          查看搜索过的关键词，history clear 清空
     videofm gui              打开界面（会一直占用终端，直到关窗）
     videofm quit             停止播放，退出后台并关闭窗口

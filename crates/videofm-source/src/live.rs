@@ -1,13 +1,14 @@
 //! Bilibili 直播。和视频共用登录。
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use videofm_core::{Sort, Source, Track, parse_beijing_time};
 
 use crate::bilibili::{Bilibili, bad, headers, plain_text, secure};
-use crate::{Error, Stream, Video};
+use crate::{Error, Relay, Stream, Video};
 
-/// 没有开播时的错误，内容固定，供上层分辨。
-pub const OFFLINE: &str = "直播间未开播";
+pub use videofm_core::protocol::OFFLINE;
 
 const API: &str = "https://api.live.bilibili.com/xlive/web-room";
 /// 原画。没有登录时网站会自动降低。
@@ -105,7 +106,17 @@ impl Bilibili {
         let best = self.live_streams(track, false, BEST)?;
         let flv = addresses(&best, "flv");
         let found = self.with_picture(&flv);
-        let found = found.or_else(|| addresses(&best, "fmp4").into_iter().next());
+        if found.is_none()
+            && let Some(url) = addresses(&best, "fmp4").into_iter().next()
+        {
+            let relay = Relay::open_live(url, headers()).map_err(|e| bad(&e.to_string()))?;
+            return Ok(Video {
+                url: relay.url(0),
+                live: true,
+                relay: Some(Arc::new(relay)),
+                ..Video::default()
+            });
+        }
         let found = found.or_else(|| {
             let lower = self.live_streams(track, false, LOWER).ok()?;
             self.with_picture(&addresses(&lower, "flv"))

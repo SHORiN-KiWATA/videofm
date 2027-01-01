@@ -301,16 +301,57 @@ impl Bilibili {
         Comments { list, rules }
     }
 
-    fn rules(&self, cid: &str, aid: u64) -> Rules {
-        if lock(&self.login).is_none() {
-            return Rules::default();
-        }
+    /// 账号里的屏蔽词、正则和用户。
+    fn account_rules(&self) -> Rules {
         let data = self.get("/dm/filter/user", &[]).unwrap_or_default();
         let all = data["rule"].as_array().map_or(&[][..], Vec::as_slice);
         let of = |kind: u64| {
             (all.iter().filter(move |r| r["type"] == kind)).filter_map(|r| r["filter"].as_str())
         };
-        let mut rules = Rules::new(of(0), of(1), of(2));
+        Rules::new(of(0), of(1), of(2))
+    }
+
+    /// 直播间另有一份屏蔽词和用户，和账号里的合起来用。
+    pub fn live_rules(&self, track: &Track) -> Rules {
+        if lock(&self.login).is_none() {
+            return Rules::default();
+        }
+        let mut rules = self.account_rules();
+        let url = "https://api.live.bilibili.com/xlive/web-room/v1/index/getInfoByUser";
+        let data = self.get_url(url, &[("room_id", &track.id)]);
+        let shield = data.unwrap_or_default()["shield_info"].take();
+        let list = |name: &str| shield[name].as_array().map_or(&[][..], Vec::as_slice);
+        rules.extend(
+            list("keyword_list").iter().filter_map(Value::as_str),
+            (list("shield_user_list").iter()).filter_map(|u| u["uid"].as_u64()),
+        );
+        rules
+    }
+
+    /// 登录的用户编号和签名用的密钥。没有登录时编号是 0。
+    pub(crate) fn identity(&self) -> Result<(u64, String), Error> {
+        let (body, _) = self.fetch(&format!("{API}/web-interface/nav"), &[], &self.cookie()?)?;
+        let data = &body["data"];
+        let key = |name: &str| {
+            let url = data["wbi_img"][name].as_str()?;
+            let file = url.rsplit('/').next()?;
+            file.split('.').next().map(str::to_owned)
+        };
+        let keys = key("img_url").zip(key("sub_url"));
+        let (a, b) = keys.ok_or_else(|| bad("未能取得签名密钥"))?;
+        Ok((data["mid"].as_u64().unwrap_or(0), a + &b))
+    }
+
+    pub(crate) fn device_id(&self) -> Result<String, Error> {
+        let device = self.device()?;
+        Ok(device.trim_start_matches("buvid3=").to_owned())
+    }
+
+    fn rules(&self, cid: &str, aid: u64) -> Rules {
+        if lock(&self.login).is_none() {
+            return Rules::default();
+        }
+        let mut rules = self.account_rules();
         let query = [("type", "1"), ("oid", cid), ("pid", &aid.to_string())];
         if let Ok(data) = self.bytes("/v2/dm/web/view", &query) {
             danmaku::apply_settings(&data, &mut rules);

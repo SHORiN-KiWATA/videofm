@@ -1,10 +1,13 @@
 //! 音源：搜索视频，取得音频直链和简介。调用会阻塞，由上层放到后台线程。
 
 mod bilibili;
+mod chat;
 mod danmaku;
 mod download;
+mod hls;
 mod live;
 mod relay;
+mod remux;
 mod youtube;
 
 pub use bilibili::{Poll, Ticket};
@@ -140,6 +143,21 @@ impl Sources {
 
     pub fn comments(&self, video: &Video) -> Comments {
         self.bilibili.comments(video)
+    }
+
+    /// 接收直播间的实时弹幕，断开会重连，直到 `alive` 返回假。
+    pub fn live_comments(
+        &self,
+        track: &Track,
+        alive: &dyn Fn() -> bool,
+        send: &mut dyn FnMut(Comment),
+    ) {
+        self.bilibili.live_comments(track, alive, send);
+    }
+
+    /// 账号在直播间里生效的屏蔽规则。
+    pub fn live_rules(&self, track: &Track) -> Rules {
+        self.bilibili.live_rules(track)
     }
 
     /// 下载成 MP4，直到完成或取消才返回。

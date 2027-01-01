@@ -143,6 +143,7 @@ impl Gui {
             }
             if let Some(source) = source {
                 let dot = match source {
+                    _ if self.status().offline().is_some() => WHITE.alpha(0.5),
                     Source::Bilibili | Source::BiliLive => BILIBILI,
                     Source::Youtube => YOUTUBE,
                 };
@@ -151,10 +152,11 @@ impl Gui {
                     .bg(cpui::Color::hex(0x0c0e12).alpha(0.58))
                     .children(|ui| {
                         ui.row().size(6, 6).rounded_full().bg(dot).children(|_| {});
-                        ui.text(source.label())
-                            .text_size(12)
-                            .font_medium()
-                            .text_color(WHITE);
+                        let label = match self.status().offline() {
+                            Some(offline) => format!("{} · {offline}", source.label()),
+                            None => source.label().to_owned(),
+                        };
+                        ui.text(label).text_size(12).font_medium().text_color(WHITE);
                     });
             }
             if let Some(track) = self.status().track.clone() {
@@ -447,9 +449,9 @@ impl Gui {
         let (text, color) = match (on, status.playback) {
             (true, _) => ("直播中", look.accent),
             (_, Playback::Loading) => ("正在连接直播…", look.dim),
-            _ => ("直播已暂停", look.dim),
+            _ => (status.offline().unwrap_or("直播已暂停"), look.dim),
         };
-        let heard = format_time(self.position as u32);
+        let heard = (self.position >= 1.0).then(|| format_time(self.position as u32));
         let row = ui.row().w(frame.width).h(24).mt(8).gap(8);
         row.items_center().justify_center().children(|ui| {
             ui.row()
@@ -458,8 +460,10 @@ impl Gui {
                 .bg(color)
                 .children(|_| {});
             ui.text(text).text_size(12).text_color(color);
-            let heard = ui.text(format_args!("已听 {heard}")).text_size(12).muted();
-            heard.tabular_nums(true);
+            if let Some(heard) = heard {
+                let heard = ui.text(format_args!("已听 {heard}")).text_size(12).muted();
+                heard.tabular_nums(true);
+            }
         });
     }
 

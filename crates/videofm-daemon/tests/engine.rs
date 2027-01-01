@@ -12,7 +12,9 @@ use videofm_core::protocol::{
 use videofm_core::{EndBehavior, FavMode, Sort, Source, Track};
 use videofm_daemon::{Backend, Engine, Handle, Now, Store};
 use videofm_player::Output;
-use videofm_source::{Comments, Error, OFFLINE, Poll, Progress, Stream, Ticket, Video as Movie};
+use videofm_source::{
+    Comment, Comments, Error, OFFLINE, Poll, Progress, Rules, Stream, Ticket, Video as Movie,
+};
 
 /// 关键词就是剧本：`短` 每首半秒，`坏` 全部放不了，`空` 搜不到，`断网` 搜索出错。
 #[derive(Default)]
@@ -20,6 +22,8 @@ struct Fake {
     searches: AtomicU32,
     music: AtomicBool,
     offline: AtomicBool,
+    /// 正在接收几个直播间的弹幕。
+    chatting: AtomicU32,
     sort: Mutex<Sort>,
     videos: AtomicU32,
     polls: AtomicU32,
@@ -114,6 +118,18 @@ impl Backend for Fake {
     fn comments(&self, _: &Movie) -> Comments {
         self.comments.fetch_add(1, Ordering::Relaxed);
         Comments::default()
+    }
+
+    fn live_rules(&self, _: &Track) -> Rules {
+        Rules::default()
+    }
+
+    fn live_comments(&self, _: &Track, alive: &dyn Fn() -> bool, _: &mut dyn FnMut(Comment)) {
+        self.chatting.fetch_add(1, Ordering::Relaxed);
+        while alive() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.chatting.fetch_sub(1, Ordering::Relaxed);
     }
 
     fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error> {
@@ -520,6 +536,8 @@ fn history_is_in_order_and_kept() {
     rig.ask(Request::PlayHistory { track: a.clone() });
     assert!(rig.playing().same(&first));
     rig.until("重新排序", |s| ids(s) == [b.clone(), a.clone()]);
+    let status = rig.ask(Request::RemoveHistory { track: b.clone() });
+    assert_eq!(ids(&status), std::slice::from_ref(&a));
     assert!(rig.ask(Request::ClearHistory).played.is_empty());
     assert!(matches!(
         rig.handle.request(Request::PlayHistory { track: a }),
@@ -1065,4 +1083,28 @@ fn fm_avoids_live() {
     rig.ask(Request::SetSettings { settings });
     rig.fm("长");
     assert!(rig.playing().is_live());
+}
+
+/// 看直播时接收弹幕，关掉就停下。
+#[test]
+fn live_chat_runs_while_watching() {
+    let rig = Rig::new("live-chat");
+    rig.ask(Request::PlayResults {
+        query: "房".into(),
+        tracks: rooms("房"),
+        index: 1,
+    });
+    rig.playing();
+    let chatting = |wanted| {
+        let end = Instant::now() + Duration::from_secs(3);
+        while rig.backend.chatting.load(Ordering::Relaxed) != wanted {
+            assert!(Instant::now() < end, "弹幕没有跟着开关：{wanted}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    chatting(0);
+    watch(&rig);
+    chatting(1);
+    rig.ask(Request::Play);
+    chatting(0);
 }

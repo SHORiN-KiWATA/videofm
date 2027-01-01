@@ -23,7 +23,7 @@ use cpui::{
 };
 use cpui_desktop::{Acquired, SingleInstance};
 use videofm_core::protocol::{Details, Mode, Playback, Request, Status, TrackId};
-use videofm_core::{Appearance, Favorite, Settings, Source, Track};
+use videofm_core::{Appearance, Settings, Source, Track};
 
 use covers::Covers;
 use draw::{Bars, Glyph};
@@ -156,7 +156,7 @@ pub struct Gui {
     /// 播放列表或收藏列表里正在滑出的行，以及开始的时刻。
     sliding: HashMap<TrackId, f32>,
     /// 滑完之前照这时的列表画：播放列表和收藏列表。
-    frozen: Option<(Vec<Track>, Vec<Favorite>)>,
+    frozen: Option<panels::Lists>,
     selecting: bool,
     selected: HashSet<TrackId>,
     hovered_row: Option<TrackId>,
@@ -386,6 +386,8 @@ impl Gui {
         let before = self.status.as_ref().and_then(|s| s.error.as_ref());
         if let Some(error) = &status.error
             && before != Some(error)
+            // 封面上会标出来，不用再通知
+            && (status.offline().is_none() || !self.panels.is_empty())
         {
             notify(ui, Tone::Danger, error);
         }

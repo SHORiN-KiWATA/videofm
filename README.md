@@ -12,7 +12,7 @@ videofm
 
 使用 [CPUI](https://github.com/DEEIX-AI/cpui) 编写的简洁美观的软件，秒开极速。以类似 FM 的形式收听 Bilibili、YouTube 等视频平台的音乐视频，也可以用来听解说、听实况。
 
-如果安装了 mpv，还支持用 mpv 播放视频，Bilibili 视频支持弹幕显示。
+如果安装了 mpv，还支持用 mpv 播放视频，Bilibili 视频和直播支持弹幕显示。
 
 ## 安装
 

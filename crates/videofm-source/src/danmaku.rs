@@ -83,6 +83,17 @@ impl Rules {
         }
     }
 
+    /// 再加上直播间单独设置的屏蔽词和用户。
+    pub(crate) fn extend<'a>(
+        &mut self,
+        words: impl IntoIterator<Item = &'a str>,
+        users: impl IntoIterator<Item = u64>,
+    ) {
+        let words = words.into_iter().filter(|w| !w.is_empty());
+        self.words.extend(words.map(str::to_lowercase));
+        self.users.extend(users.into_iter().map(user_hash));
+    }
+
     pub fn allow(&self, comment: &Comment) -> bool {
         let plain = comment.color == 0xff_ffff && !comment.colorful;
         if comment.weight != 0 && comment.weight.abs() < self.level
@@ -96,6 +107,16 @@ impl Rules {
         !self.words.iter().any(|w| lower.contains(w))
             && !self.patterns.iter().any(|p| p.is_match(&comment.text))
     }
+}
+
+/// 弹幕里用户编号的写法：CRC32。
+pub(crate) fn user_hash(id: u64) -> String {
+    let crc = id.to_string().bytes().fold(u32::MAX, |crc, byte| {
+        (0..8).fold(crc ^ u32::from(byte), |c, _| {
+            (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg())
+        })
+    });
+    format!("{:x}", !crc)
 }
 
 /// 可以写成 `/规则/i`，也可以直接写规则。

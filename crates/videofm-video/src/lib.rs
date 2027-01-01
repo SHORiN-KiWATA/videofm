@@ -1,7 +1,9 @@
 //! 用 mpv 看视频：打开独立窗口，跟踪播放位置。弹幕以字幕的形式交给它。
 
+mod chat;
 mod danmaku;
 
+pub use chat::Chat;
 pub use danmaku::subtitles;
 
 use std::io::{self, BufRead, BufReader, Write};
@@ -14,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use serde_json::{Value, json};
+use videofm_core::Danmaku;
 use videofm_source::{Relay, Video};
 
 const PROGRAM: &str = "mpv";
@@ -50,6 +53,8 @@ pub struct Options<'a> {
     pub display: &'a [(String, String)],
     /// 不出画面也不出声，供测试使用。
     pub hidden: bool,
+    /// 直播的弹幕。
+    pub chat: Option<Arc<Chat>>,
 }
 
 /// 丢弃时关闭窗口。
@@ -59,6 +64,7 @@ pub struct Window {
     position: Arc<AtomicU64>,
     /// 还有几次音量设置没有得到答复。
     setting: Arc<AtomicUsize>,
+    chat: Option<Arc<Chat>>,
     _relay: Option<Arc<Relay>>,
 }
 
@@ -75,11 +81,6 @@ impl Window {
             .args(["--no-terminal", "--ytdl=no", "--idle=no", "--keep-open=no"])
             .args(["--loop-file=no", "--loop-playlist=no", "--force-window=yes"])
             .args(["--resume-playback=no", "--save-position-on-quit=no"])
-            // 默认会缓存两百多 MB，用不着
-            .args([
-                "--demuxer-max-bytes=48MiB",
-                "--demuxer-max-back-bytes=24MiB",
-            ])
             .args(["--sub-ass-override=no", "--input-ipc-client=fd://0"])
             .arg(format!("--volume={}", options.volume))
             .arg(format!(
@@ -90,8 +91,18 @@ impl Window {
             .envs(options.display.iter().map(|(k, v)| (k, v)));
         // 直播的位置从零算起，加上之前听过的时间
         let base = match video.live {
-            true => options.start.max(0.0),
+            true => {
+                // 直播只能在缓存里往回看，所以多留一些。没用完的会让给已经看过的部分
+                command.args(["--force-seekable=yes", "--demuxer-max-bytes=160MiB"]);
+                command.arg("--demuxer-max-back-bytes=32MiB");
+                options.start.max(0.0)
+            }
             false => {
+                // 默认会缓存两百多 MB，用不着
+                command.args([
+                    "--demuxer-max-bytes=48MiB",
+                    "--demuxer-max-back-bytes=24MiB",
+                ]);
                 command.arg(format!("--start={:.3}", options.start.max(0.0)));
                 0.0
             }
@@ -113,7 +124,7 @@ impl Window {
         if let Some(audio) = &video.audio {
             command.arg(format!("--audio-file={audio}"));
         }
-        if video.chat.is_some() {
+        if video.chat.is_some() || options.chat.is_some() {
             // 弹幕只随画面更新，补到 60 帧才滚动得顺
             command.arg("--vf-append=fps=60");
         }
@@ -135,15 +146,28 @@ impl Window {
             commands: ours.try_clone()?,
             position: Arc::new(AtomicU64::new(options.start.max(0.0).to_bits())),
             setting: Arc::default(),
+            chat: options.chat.clone(),
             _relay: video.relay.clone(),
         };
+        if let Some(chat) = &window.chat {
+            chat.restart();
+            window.command(json!(["observe_property", 4, "osd-dimensions"]));
+        }
         for (id, name) in [(1, "time-pos"), (2, "volume"), (3, "mute")] {
             window.command(json!(["observe_property", id, name]));
         }
         let (child, position) = (window.child.clone(), window.position.clone());
         let (setting, sound) = (window.setting.clone(), (options.volume, options.muted));
+        let chat = window.chat.clone();
         thread::spawn(move || {
-            let last = follow(ours, (&position, base), &setting, sound, &events);
+            let last = follow(
+                ours,
+                (&position, base),
+                &setting,
+                sound,
+                chat.as_deref(),
+                &events,
+            );
             let _ = lock(&child).wait();
             events(last);
         });
@@ -183,15 +207,25 @@ impl Window {
         self.command(json!(["set_property", "sub-visibility", on]));
     }
 
+    /// 直播弹幕换成新的样式。
+    pub fn restyle_chat(&self, style: &Danmaku) {
+        if let Some(command) = self.chat.as_ref().and_then(|c| c.set_style(style)) {
+            self.command(command);
+        }
+    }
+
     fn command(&self, command: Value) {
         self.write(&json!({ "command": command }));
     }
 
     /// 窗口可能正好关掉了，写不进去不用管。
     fn write(&self, message: &Value) {
-        let line = format!("{message}\n");
-        let _ = (&self.commands).write_all(line.as_bytes());
+        send(&self.commands, message);
     }
+}
+
+fn send(mut mpv: &UnixStream, message: &Value) {
+    let _ = mpv.write_all(format!("{message}\n").as_bytes());
 }
 
 impl Drop for Window {
@@ -210,10 +244,16 @@ fn follow(
     (position, base): (&AtomicU64, f64),
     setting: &AtomicUsize,
     mut sound: (u8, bool),
+    chat: Option<&Chat>,
     events: &impl Fn(Event),
 ) -> Event {
     let (mut started, mut ended, mut reason) = (false, false, None);
-    for line in BufReader::new(stream).lines() {
+    let overlay = |command: Option<Value>| {
+        if let Some(command) = command {
+            send(&stream, &json!({ "command": command }));
+        }
+    };
+    for line in BufReader::new(&stream).lines() {
         let Ok(line) = line else { break };
         let Ok(message) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -222,6 +262,10 @@ fn follow(
             setting.fetch_sub(1, Ordering::Relaxed);
         }
         match message["event"].as_str() {
+            Some("property-change") if message["name"] == "osd-dimensions" => {
+                let ratio = message["data"]["aspect"].as_f64();
+                overlay(chat.zip(ratio).and_then(|(chat, ratio)| chat.resize(ratio)));
+            }
             Some("property-change") if message["name"] != "time-pos" => {
                 let mut now = sound;
                 match &message["data"] {
@@ -242,6 +286,7 @@ fn follow(
             }
             Some("property-change") => {
                 if let Some(at) = message["data"].as_f64() {
+                    overlay(chat.and_then(|chat| chat.advance(at)));
                     position.store((base + at.max(0.0)).to_bits(), Ordering::Relaxed);
                 }
             }
@@ -295,6 +340,7 @@ mod tests {
             (&AtomicU64::new(0), 0.0),
             &setting,
             (75, false),
+            None,
             &|e| {
                 let _ = sender.send(e);
             },

@@ -16,7 +16,8 @@ use videofm_core::protocol::{
 use videofm_core::{EndBehavior, FavMode, Favorite, Settings, Sort, Source, Track};
 use videofm_player::{Entry, Event, Output, Player};
 use videofm_source::{
-    Comments, Error, MAX_PAGE, OFFLINE, Poll, Progress, Sources, Stream, Ticket, Video,
+    Comment, Comments, Error, MAX_PAGE, OFFLINE, Poll, Progress, Rules, Sources, Stream, Ticket,
+    Video,
 };
 
 use crate::Store;
@@ -65,6 +66,9 @@ pub trait Backend: Send + Sync + 'static {
     fn set_browser(&self, browser: Option<String>);
     fn video(&self, track: &Track) -> Result<Video, Error>;
     fn comments(&self, video: &Video) -> Comments;
+    fn live_rules(&self, track: &Track) -> Rules;
+    /// 一直接收，直到 `alive` 返回假。
+    fn live_comments(&self, track: &Track, alive: &dyn Fn() -> bool, send: &mut dyn FnMut(Comment));
     fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error>;
     fn browsers(&self) -> Vec<String>;
     fn browser_logged_in(&self, browser: &str) -> Result<bool, Error>;
@@ -104,6 +108,17 @@ impl Backend for Sources {
     }
     fn comments(&self, video: &Video) -> Comments {
         Sources::comments(self, video)
+    }
+    fn live_rules(&self, track: &Track) -> Rules {
+        Sources::live_rules(self, track)
+    }
+    fn live_comments(
+        &self,
+        track: &Track,
+        alive: &dyn Fn() -> bool,
+        send: &mut dyn FnMut(Comment),
+    ) {
+        Sources::live_comments(self, track, alive, send);
     }
     fn download(&self, track: &Track, path: &Path, progress: Progress<'_>) -> Result<(), Error> {
         Sources::download(self, track, path, progress)
@@ -635,6 +650,11 @@ impl Engine {
             Request::Prev => self.previous(),
             Request::Seek { seconds } => self.seek(seconds)?,
             Request::PlayHistory { track } => self.play_history(&track)?,
+            Request::RemoveHistory { track } => {
+                let mut played = self.played.clone();
+                played.retain(|t| TrackId::from(t) != track);
+                self.save_played(played)?;
+            }
             Request::ClearHistory => self.save_played(Vec::new())?,
             Request::AddFavorite { mut track, group } => {
                 track.online = None;
@@ -1296,7 +1316,7 @@ impl Engine {
 
     fn failed(&mut self, mut reason: String) {
         if reason == OFFLINE && self.position > 0.0 {
-            reason = "直播已结束".into();
+            reason = protocol::ENDED.into();
         }
         if self.stays_on_live() {
             self.finish();
@@ -1633,7 +1653,24 @@ impl Engine {
         self.error = None;
         self.serial += 1;
         let serial = self.serial;
-        self.video = Some(Watching::new(serial, start, display));
+        let mut video = Watching::new(serial, start, display);
+        if track.is_live() {
+            let chat = Arc::downgrade(&video.start_chat(&self.settings.danmaku));
+            let (backend, track) = (self.backend.clone(), track.clone());
+            thread::spawn(move || {
+                let rules = backend.live_rules(&track);
+                if let Some(chat) = chat.upgrade() {
+                    chat.set_rules(rules);
+                }
+                let alive = || chat.strong_count() > 0;
+                backend.live_comments(&track, &alive, &mut |comment| {
+                    if let Some(chat) = chat.upgrade() {
+                        chat.push(comment);
+                    }
+                });
+            });
+        }
+        self.video = Some(video);
         self.find_video(serial, track, true);
         Ok(())
     }
