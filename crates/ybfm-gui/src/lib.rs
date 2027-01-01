@@ -2,6 +2,7 @@
 
 mod covers;
 mod draw;
+mod gtk;
 mod link;
 mod look;
 mod panels;
@@ -14,11 +15,11 @@ use std::time::Duration;
 
 use cpui::{
     App, AppControl, Color, ColorStop, CursorIcon, FillRule, GradientShape, Key, Motion, Options,
-    Painter, Path, Rect, Response, Sizing, ToastPosition, Ui, Window, accesskit::Role,
+    Painter, Path, Rect, Response, Sizing, ToastPosition, Tone, Ui, Window, accesskit::Role,
 };
 use cpui_desktop::{Acquired, SingleInstance};
 use ybfm_core::protocol::{Details, Mode, Playback, Request, Status, TrackId};
-use ybfm_core::{Settings, Theme as Tone, Track};
+use ybfm_core::{Appearance, Settings, Track};
 
 use covers::Covers;
 use draw::{Bars, Glyph};
@@ -29,7 +30,11 @@ pub use link::Connect;
 
 pub const WIDTH: f32 = 400.0;
 pub const HEIGHT: f32 = 548.0;
+const MIN_WIDTH: f32 = 340.0;
+const MIN_HEIGHT: f32 = 460.0;
 const RADIUS: f32 = 16.0;
+/// 窗口再宽，内容也只到这么宽。
+const MAX_CONTENT: f32 = 640.0;
 
 /// 改动之后这段时间里以界面上的为准，免得后台还没处理完就跳回去。
 const HOLD: Duration = Duration::from_millis(400);
@@ -45,25 +50,26 @@ enum Panel {
     About,
 }
 
-/// 打开窗口，直到关闭。`covers` 是收藏封面的缓存目录。
+/// 打开窗口，直到关闭。`covers` 是收藏封面的缓存目录，`config` 是用户的配置目录，
+/// 用来读取系统的 GTK 配色。
 ///
 /// 已经有窗口时把它叫到前面，不再开第二个。
-pub fn run(connect: Connect, covers: PathBuf) -> Result<(), String> {
+pub fn run(connect: Connect, covers: PathBuf, config: PathBuf) -> Result<(), String> {
     let instance = match SingleInstance::acquire("io.github.shorin.ybfm") {
         Ok(Acquired::Held(instance)) => Some(instance),
         Ok(Acquired::Forwarded) => return Ok(()),
         // 查不了就照常打开
         Err(_) => None,
     };
+    let mut gui = Gui::new(connect, covers, config);
+    gui.instance = instance;
     let options = Options::new("YBFM")
         .app_id("ybfm")
         .size(WIDTH, HEIGHT)
-        .resizable(false)
+        .min_size(MIN_WIDTH, MIN_HEIGHT)
         .decorations(false)
         .transparent(true)
-        .theme(DARK.theme());
-    let mut gui = Gui::new(connect, covers);
-    gui.instance = instance;
+        .theme(gui.look.theme());
     cpui::run(options, gui).map_err(|e| e.to_string())
 }
 
@@ -71,6 +77,8 @@ pub struct Gui {
     instance: Option<SingleInstance>,
     connect: Connect,
     covers_dir: PathBuf,
+    config: PathBuf,
+    follower: Option<gtk::Follower>,
     parts: Option<(Link, Covers)>,
 
     status: Option<Box<Status>>,
@@ -83,6 +91,10 @@ pub struct Gui {
     connection_error: Option<String>,
 
     look: Look,
+    /// 现成控件正在用的配色。
+    themed: Option<Look>,
+    /// 系统的配色。
+    system: Look,
     tint: Color,
     bars: Bars,
     levels: Vec<f32>,
@@ -117,8 +129,12 @@ impl App for Gui {
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.receive(ui);
-        ui.set_toast_position(ToastPosition::TopCenter);
-        ui.set_toast_width(300);
+        // 面板的标题在顶部，主界面的播放按钮在底部，提示都要避开
+        ui.set_toast_position(match self.panels.is_empty() {
+            true => ToastPosition::TopCenter,
+            false => ToastPosition::BottomCenter,
+        });
+        ui.set_toast_margin(cpui::Edges::all(14));
 
         if ui.take_key(Key::Escape) {
             self.escape();
@@ -149,8 +165,12 @@ impl App for Gui {
                         .inset(0)
                         .px(10)
                         .pt(18)
+                        .items_center()
                         .translate(0, offset);
-                    layer.children(|ui| self.panel(ui, panel));
+                    layer.children(|ui| {
+                        let content = ui.column().w_fill().h_fill().max_w(MAX_CONTENT);
+                        content.children(|ui| self.panel(ui, panel));
+                    });
                 }
             }
         });
@@ -158,11 +178,14 @@ impl App for Gui {
 }
 
 impl Gui {
-    pub fn new(connect: Connect, covers_dir: PathBuf) -> Self {
+    pub fn new(connect: Connect, covers_dir: PathBuf, config: PathBuf) -> Self {
+        let system = gtk::load(&config);
         Self {
             instance: None,
             connect,
             covers_dir,
+            config,
+            follower: None,
             parts: None,
             status: None,
             reported: Settings::default(),
@@ -171,7 +194,9 @@ impl Gui {
             position_held: None,
             seeking: None,
             connection_error: None,
-            look: DARK,
+            look: system,
+            themed: None,
+            system,
             tint: Color::hex(0x4d6b88),
             bars: Bars::default(),
             levels: Vec::new(),
@@ -215,6 +240,7 @@ impl Gui {
             if let Some(instance) = &self.instance {
                 instance.wake_with(waker.clone());
             }
+            self.follower = gtk::Follower::new(self.config.clone(), waker.clone());
             let covers = Covers::new(self.covers_dir.clone(), &waker);
             self.parts = Some((Link::new(self.connect.clone(), waker), covers));
         }
@@ -236,7 +262,7 @@ impl Gui {
                 Event::Error(error) => {
                     self.settings_held = None;
                     if self.status.is_some() {
-                        notify(ui, &error);
+                        notify(ui, Tone::Danger, &error);
                     }
                     self.connection_error = Some(error);
                 }
@@ -253,15 +279,18 @@ impl Gui {
         {
             status.settings = self.reported.clone();
         }
-        let tone = self.status.as_ref().map(|s| s.settings.theme);
-        self.look = if tone == Some(Tone::Light) {
-            LIGHT
-        } else {
-            DARK
+        if let Some(look) = self.follower.as_ref().and_then(gtk::Follower::latest) {
+            self.system = look;
+        }
+        let look = match self.status.as_ref().map(|s| s.settings.appearance) {
+            None | Some(Appearance::System) => self.system,
+            Some(Appearance::Dark) => DARK,
+            Some(Appearance::Light) => LIGHT,
         };
-        let theme = self.look.theme();
-        if ui.theme().background != theme.background {
-            ui.set_theme(theme);
+        self.look = look;
+        if self.themed != Some(look) {
+            self.themed = Some(look);
+            ui.set_theme(look.theme());
         }
     }
 
@@ -274,7 +303,7 @@ impl Gui {
         if let Some(error) = &status.error
             && before != Some(error)
         {
-            notify(ui, error);
+            notify(ui, Tone::Danger, error);
         }
         self.reported = status.settings.clone();
         if let (Some(_), Some(old)) = (self.settings_held, &self.status) {
@@ -398,9 +427,16 @@ impl Gui {
     }
 }
 
-fn notify(ui: &mut Ui<'_>, text: &str) {
+/// 窗口顶部的一条提示，宽度跟着文字走，太长才换行。
+fn notify(ui: &mut Ui<'_>, tone: Tone, text: &str) {
+    let widths = text.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.0 });
+    let room = ui.window_size().0 - 28.0;
+    ui.set_toast_width((widths.sum::<f32>() + 62.0).clamp(120.0, room));
     ui.toast(text)
         .key("notice")
+        .tone(tone)
+        .icon_size(16)
+        .panel(|s| s.px(14).py(9).gap(8).rounded(19))
         .duration(Duration::from_millis(2400));
 }
 

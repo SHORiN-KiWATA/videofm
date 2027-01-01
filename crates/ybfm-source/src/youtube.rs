@@ -5,7 +5,7 @@ use ybfm_core::{Source, Track};
 
 use crate::{Error, Hit, Stream};
 
-const PAGE_SIZE: u32 = 20;
+const PAGE_SIZE: u32 = 40;
 
 /// 直链常因缺少 YouTube 的验证令牌而返回 403，HLS 不需要，所以优先用它。
 const FORMAT: &str = "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=480]/bestaudio/best";
@@ -27,6 +27,8 @@ pub fn search(query: &str, page: u32) -> Result<Vec<Hit>, Error> {
             Some(Hit {
                 track: parse_track(item)?,
                 plays: item["view_count"].as_u64().unwrap_or(0),
+                about: item["description"].as_str().unwrap_or_default().to_owned(),
+                talk: false,
             })
         })
         .collect())
@@ -36,7 +38,7 @@ pub fn resolve(track: &Track) -> Result<Stream, Error> {
     let data = run(&["--no-playlist", "-f", FORMAT, "--", &track.url])?;
     let url = data["url"]
         .as_str()
-        .ok_or_else(|| bad("没有取得音频地址"))?;
+        .ok_or_else(|| bad("未能获取音频地址"))?;
     let codec = data["acodec"]
         .as_str()
         .unwrap_or("")
@@ -92,7 +94,7 @@ fn run(args: &[&str]) -> Result<Value, Error> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => bad("没有找到 yt-dlp，请先安装"),
+            std::io::ErrorKind::NotFound => bad("未找到 yt-dlp，请先安装"),
             _ => bad(&e.to_string()),
         })?;
     if !output.status.success() {

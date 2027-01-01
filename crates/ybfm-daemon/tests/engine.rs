@@ -66,6 +66,8 @@ impl Backend for Fake {
             .map(|i| Hit {
                 track: track(i),
                 plays: 0,
+                about: String::new(),
+                talk: false,
             })
             .collect())
     }
@@ -235,7 +237,7 @@ fn gives_up_after_repeated_failures() {
 #[test]
 fn explains_an_empty_or_failed_search() {
     let rig = Rig::new("none");
-    for (query, error) in [("空", "没有找到相关的音乐"), ("断网", "连不上")] {
+    for (query, error) in [("空", "未找到相关音乐"), ("断网", "连不上")] {
         rig.fm(query);
         let status = rig.until("停下", |s| s.playback == Playback::Stopped);
         assert_eq!(status.error.as_deref(), Some(error));

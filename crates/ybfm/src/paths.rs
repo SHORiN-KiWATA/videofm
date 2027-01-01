@@ -9,6 +9,8 @@ pub struct Paths {
     pub data: PathBuf,
     pub cache: PathBuf,
     pub runtime: PathBuf,
+    /// 用户的配置目录，系统配色从这里读取。
+    pub user_config: PathBuf,
 }
 
 impl Paths {
@@ -22,6 +24,7 @@ impl Paths {
         };
         Ok(Self {
             config: config.join("ybfm"),
+            user_config: config,
             data: data.join("ybfm"),
             cache: cache.join("ybfm"),
             runtime: runtime.join("ybfm"),
@@ -54,5 +57,5 @@ fn absolute(name: &str) -> Option<PathBuf> {
 fn base(name: &str, fallback: &str) -> io::Result<PathBuf> {
     absolute(name)
         .or_else(|| env::home_dir().map(|home| home.join(fallback)))
-        .ok_or_else(|| io::Error::other("找不到用户目录"))
+        .ok_or_else(|| io::Error::other("未找到用户目录"))
 }

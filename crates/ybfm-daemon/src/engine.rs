@@ -19,9 +19,11 @@ const TICK: Duration = Duration::from_secs(1);
 /// 直链会过期，预先取得的超过这个时间就重新取。
 const STREAM_LIFETIME: Duration = Duration::from_secs(30 * 60);
 /// 连续这么多首放不出来就停下。
-const MAX_FAILURES: u32 = 3;
+// 搜索结果里常有已失效的视频，少了会误停
+const MAX_FAILURES: u32 = 6;
 const MAX_HISTORY: usize = 50;
 const MAX_TIMER: u32 = 360;
+const MAX_SEARCHES: usize = 10;
 /// 播过几秒之后，「上一首」先回到开头。
 const RESTART_AFTER: f64 = 4.0;
 
@@ -67,7 +69,7 @@ impl Handle {
         let _ = self.0.send(Message::Request(request, sender));
         reply
             .recv()
-            .unwrap_or_else(|_| Response::Error("后台已经停止".into()))
+            .unwrap_or_else(|_| Response::Error("后台已停止".into()))
     }
 
     /// 持续接收状态，丢掉接收端就停止。
@@ -97,6 +99,10 @@ pub struct Engine {
 
     settings: Settings,
     favorites: Vec<Favorite>,
+    /// 搜索过的关键词，最近的在前。
+    searches: Vec<String>,
+    /// 这一轮实际拿去搜索的词。
+    words: String,
 
     player: Option<Player>,
     player_id: u64,
@@ -143,6 +149,7 @@ impl Engine {
         player_args: Vec<String>,
     ) -> std::io::Result<(Self, Handle)> {
         let (settings, favorites) = store.load()?;
+        let searches = store.load_searches()?;
         let (outbox, inbox) = channel();
         let handle = Handle(outbox.clone());
         let engine = Self {
@@ -153,6 +160,8 @@ impl Engine {
             outbox,
             settings,
             favorites,
+            searches,
+            words: String::new(),
             player: None,
             player_id: 0,
             entry: None,
@@ -287,9 +296,14 @@ impl Engine {
             }
             Request::RenameGroup { from, to } => self.rename_group(&from, to.trim())?,
             Request::SetSettings { settings } => self.set_settings(settings)?,
+            Request::ForgetSearches { query } => {
+                let mut searches = self.searches.clone();
+                searches.retain(|s| query.as_ref().is_some_and(|q| q != s));
+                self.save_searches(searches)?;
+            }
             Request::Timer { minutes } => {
                 if minutes > MAX_TIMER {
-                    return Err(format!("定时不能超过 {MAX_TIMER} 分钟"));
+                    return Err(format!("定时时长不能超过 {MAX_TIMER} 分钟"));
                 }
                 let length = Duration::from_secs(u64::from(minutes) * 60);
                 self.timer = (minutes > 0).then(|| (Instant::now() + length, minutes * 60));
@@ -302,6 +316,17 @@ impl Engine {
 
     fn start_fm(&mut self, query: &str) {
         let query = if query.is_empty() { RECOMMEND } else { query };
+        if query != RECOMMEND {
+            let others = self.searches.iter().filter(|s| *s != query);
+            let searches = std::iter::once(query.to_owned())
+                .chain(others.cloned())
+                .take(MAX_SEARCHES)
+                .collect();
+            // 历史没存上不影响播放
+            if let Err(e) = self.save_searches(searches) {
+                eprintln!("{e}");
+            }
+        }
         self.mode = Mode::Fm {
             query: query.to_owned(),
         };
@@ -329,6 +354,7 @@ impl Engine {
         } else {
             self.page
         };
+        self.words.clone_from(&words);
         self.search += 1;
         self.found_any = false;
         let sources = self.enabled_sources();
@@ -362,7 +388,7 @@ impl Engine {
         match result {
             Ok(list) => {
                 self.found_any |= !list.is_empty();
-                self.pool.add(list);
+                self.pool.add(&self.words, list);
             }
             Err(e) => self.error = Some(e.0),
         }
@@ -379,8 +405,7 @@ impl Engine {
                 } else {
                     self.want_next = false;
                     self.playback = Playback::Stopped;
-                    self.error
-                        .get_or_insert_with(|| "没有找到相关的音乐".into());
+                    self.error.get_or_insert_with(|| "未找到相关音乐".into());
                 }
             }
         } else if self.playback == Playback::Playing {
@@ -395,7 +420,7 @@ impl Engine {
             Some(id) => list.into_iter().find(|t| TrackId::from(t) == *id),
             None => list.into_iter().next(),
         };
-        let track = track.ok_or("没有找到这项收藏")?;
+        let track = track.ok_or("未找到该收藏")?;
         self.mode = Mode::Favorites { group };
         self.want_next = false;
         self.search += 1;
@@ -785,7 +810,7 @@ impl Engine {
 
     fn seek(&mut self, seconds: f64) -> Result<(), String> {
         if !seconds.is_finite() {
-            return Err("位置不正确".into());
+            return Err("播放位置无效".into());
         }
         let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
         if self.entry.is_some() && self.playback != Playback::Loading {
@@ -810,7 +835,7 @@ impl Engine {
     // ---- 收藏和设置 ----
 
     fn toggle_favorite(&mut self) -> Result<(), String> {
-        let track = self.track.clone().ok_or("还没有播放歌曲")?;
+        let track = self.track.clone().ok_or("当前没有播放歌曲")?;
         let group = match &self.mode {
             Mode::Fm { query } => query.clone(),
             Mode::Favorites { group } => group.clone().unwrap_or_else(|| "默认收藏".into()),
@@ -829,7 +854,7 @@ impl Engine {
             return Err("分组名称不能为空".into());
         }
         if !self.favorites.iter().any(|f| f.group == from) {
-            return Err("没有这个分组".into());
+            return Err("未找到该分组".into());
         }
         self.change_favorites(|favorites| {
             for favorite in favorites.iter_mut().filter(|f| f.group == from) {
@@ -841,6 +866,12 @@ impl Engine {
         {
             *group = to.to_owned();
         }
+        Ok(())
+    }
+
+    fn save_searches(&mut self, searches: Vec<String>) -> Result<(), String> {
+        (self.store.save_searches(&searches)).map_err(|e| format!("搜索历史保存失败：{e}"))?;
+        self.searches = searches;
         Ok(())
     }
 
@@ -867,7 +898,7 @@ impl Engine {
 
     fn set_settings(&mut self, mut settings: Settings) -> Result<(), String> {
         if !settings.bilibili && !settings.youtube {
-            return Err("至少需要保留一个音源".into());
+            return Err("请至少保留一个音源".into());
         }
         settings.volume = settings.volume.min(100);
         if settings == self.settings {
@@ -902,7 +933,7 @@ impl Engine {
                 self.resolve(&track);
             }
             None => {
-                let _ = reply.send(Response::Error("没有找到这首歌".into()));
+                let _ = reply.send(Response::Error("未找到该歌曲".into()));
             }
         }
     }
@@ -922,6 +953,7 @@ impl Engine {
             position,
             duration: self.duration,
             favorites: self.favorites.clone(),
+            searches: self.searches.clone(),
             settings: self.settings.clone(),
             timer: self.timer.map(|(end, total)| {
                 let left = end.saturating_duration_since(Instant::now());

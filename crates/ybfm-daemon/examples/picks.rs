@@ -21,7 +21,7 @@ fn main() {
                 hits.len()
             );
             let mut pool = Pool::default();
-            pool.add(hits.clone());
+            pool.add(&query, hits.clone());
             while let Some(track) = pool.take() {
                 let plays = hits
                     .iter()

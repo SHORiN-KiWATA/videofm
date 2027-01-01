@@ -10,9 +10,13 @@ use std::{env, fs, io, process, thread};
 use cpui::Key;
 use cpui_test::{Harness, Role, Setup};
 use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status};
-use ybfm_core::{Favorite, Settings, Source, Theme, Track};
+use ybfm_core::{Appearance, Favorite, Settings, Source, Track};
 use ybfm_gui::{Gui, HEIGHT, WIDTH};
 use ybfm_ipc::Connection;
+
+const GOLD: &str = "@define-color window_bg_color #221f17; @define-color window_fg_color #e9e2d4;
+    @define-color popover_bg_color #221f17;
+    @define-color accent_bg_color #dec56e; @define-color accent_fg_color #3b2f00;";
 
 struct Fake {
     status: Status,
@@ -80,6 +84,7 @@ fn status() -> Status {
         duration: 245.0,
         favorite: true,
         favorites,
+        searches: vec!["日文 原版 起风了".into(), "周杰伦".into(), "lofi".into()],
         settings: Settings {
             onboarded: true,
             ..Settings::default()
@@ -134,6 +139,8 @@ impl Test {
                 fs::copy(file.path(), dir.join(file.file_name())).unwrap();
             }
         }
+        fs::create_dir_all(dir.join("gtk-4.0")).unwrap();
+        fs::write(dir.join("gtk-4.0/gtk.css"), GOLD).unwrap();
         let fake = Arc::new(Mutex::new(Fake {
             status,
             requests: Vec::new(),
@@ -148,7 +155,7 @@ impl Test {
             Connection::new(client)
         });
         let setup = Setup::new().size(WIDTH, HEIGHT).scale(2.0);
-        let ui = Harness::with(setup, Gui::new(connect, dir.clone()));
+        let ui = Harness::with(setup, Gui::new(connect, dir.clone(), dir.clone()));
         let mut test = Self { ui, fake, dir };
         test.run(600);
         test
@@ -251,10 +258,10 @@ fn looks() {
     vinyl.settings.show_cover = false;
     vinyl.timer = Some((1799, 1800));
     Test::new("vinyl", vinyl.clone()).shot("vinyl");
-    vinyl.settings.theme = Theme::Light;
+    vinyl.settings.appearance = Appearance::Light;
     Test::new("vinyl-light", vinyl).shot("vinyl-light");
     let mut light = status();
-    light.settings.theme = Theme::Light;
+    light.settings.appearance = Appearance::Light;
     let mut t = Test::new("light", light);
     t.shot("main-light");
     t.click("收藏列表");
@@ -265,22 +272,33 @@ fn looks() {
     let mut t = Test::new("empty", empty);
     t.shot("empty");
     t.click("收藏列表");
-    assert!(t.has("还没有收藏歌曲"));
+    assert!(t.has("暂无收藏"));
 }
 
 #[test]
 fn searching() {
     let mut t = Test::new("search", status());
-    t.click("搜索 FM");
+    t.click("搜索");
     t.shot("search");
     t.ui.type_text("周杰伦");
     t.ui.key(Key::Enter);
     t.run(300);
     t.sent(&["fm", "周杰伦"]);
-    assert!(!t.has("搜索随机 FM"));
-    t.click("搜索 FM");
-    t.click("Lo-Fi 专注");
+    assert!(!t.has("搜索历史"));
+    t.click("搜索");
+    t.click("lofi");
     t.sent(&["fm", "lofi"]);
+    t.click("搜索");
+    let remove =
+        t.ui.all(Role::Button)
+            .into_iter()
+            .find(|b| b.name() == Some("删除记录"));
+    let remove = remove.unwrap().rect();
+    t.ui.click_at((remove.x + 10.0, remove.y + 10.0));
+    t.run(300);
+    t.sent(&["forget_searches", "起风了"]);
+    t.click("清空");
+    t.sent(&["forget_searches", "null"]);
 }
 
 #[test]
@@ -293,7 +311,7 @@ fn favorites() {
     t.ui.move_to(middle);
     t.run(200);
     t.shot("favorites-hover");
-    t.click("移出收藏");
+    t.click("取消收藏");
     t.sent(&["remove_favorites", "b4"]);
     assert!(t.has("收藏列表"), "移出时不该开始播放");
 
@@ -322,8 +340,10 @@ fn favorites() {
     t.click("多选");
     t.ui.click_at(middle);
     t.run(200);
+    assert!(t.has("已选 1 首"));
+    assert!(t.ui.find(Role::Button, "播放全部").is_none());
     t.shot("favorites-select");
-    t.click("删除选中项");
+    t.click("取消收藏所选歌曲");
     t.sent(&["remove_favorites", "b4"]);
 
     t.click("多选");
@@ -345,6 +365,8 @@ fn details() {
     t.run(500);
     t.shot("info-end");
     t.click("复制链接");
+    t.run(200);
+    t.shot("notice");
     t.click("关闭");
     assert!(!t.has("AAC · 319 kbps"));
 }
@@ -371,7 +393,7 @@ fn settings() {
     assert_eq!(t.requests().len(), 0, "不能关掉最后一个音源");
     t.ui.click(Role::RadioButton, "浅色");
     t.run(300);
-    t.sent(&["\"theme\":\"light\""]);
+    t.sent(&["\"appearance\":\"light\""]);
     t.click("关闭");
     open_menu(&mut t, "关于");
     t.shot("about");
@@ -380,7 +402,7 @@ fn settings() {
 #[test]
 fn timer() {
     let mut t = Test::new("timer", status());
-    open_menu(&mut t, "定时");
+    open_menu(&mut t, "定时暂停");
     t.shot("timer");
     t.ui.type_text("999");
     t.ui.key(Key::Enter);
@@ -403,8 +425,44 @@ fn first_use() {
     t.shot("onboarding");
     t.ui.key(Key::Escape);
     t.run(200);
-    assert!(t.has("选择你的音乐来源"), "还没选完不能跳过");
-    t.click("开始听歌");
+    assert!(t.has("选择音源"), "还没选完不能跳过");
+    t.click("开始使用");
     t.sent(&["\"onboarded\":true"]);
-    assert!(t.has("搜索随机 FM"));
+    assert!(t.has("搜索历史"));
+}
+
+#[test]
+fn resizes() {
+    let mut t = Test::new("resize", status());
+    for (w, h) in [
+        (340.0, 460.0),
+        (400.0, 760.0),
+        (900.0, 620.0),
+        (1100.0, 1000.0),
+    ] {
+        t.ui.resize(w, h);
+        t.run(500);
+        for name in ["取消收藏", "更多", "收藏列表", "静音", "暂停"] {
+            let r = t.ui.get(Role::Button, name).rect();
+            let inside = r.x >= 16.0 && r.x + r.w <= w - 16.0 && r.y + r.h <= h - 8.0;
+            assert!(inside, "{w}×{h} 时「{name}」在 {r:?}");
+        }
+        t.shot(&format!("size-{w}x{h}"));
+    }
+    t.ui.resize(340.0, 460.0);
+    open_menu(&mut t, "设置");
+    t.shot("settings-small");
+}
+
+#[test]
+fn follows_gtk_colors() {
+    let mut t = Test::new("gtk", status());
+    let corner = |t: &Test| t.ui.snapshot().pixels[40 * 800 + 400];
+    let before = corner(&t);
+    let css = "@define-color window_bg_color #f4eefc; @define-color window_fg_color #201a28;
+        @define-color accent_bg_color #7a3fc0; @define-color accent_fg_color #ffffff;";
+    fs::write(t.dir.join("gtk-4.0/gtk.css"), css).unwrap();
+    t.run(900);
+    assert_ne!(corner(&t), before);
+    t.shot("gtk-purple");
 }

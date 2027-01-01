@@ -1,4 +1,4 @@
-//! 收藏和设置的存取。
+//! 收藏、设置和搜索历史的存取。
 
 use std::fs;
 use std::io::{self, Write};
@@ -10,6 +10,7 @@ use ybfm_core::{Favorite, Settings};
 pub struct Store {
     settings: PathBuf,
     favorites: PathBuf,
+    searches: PathBuf,
 }
 
 impl Store {
@@ -17,12 +18,21 @@ impl Store {
         Self {
             settings: config_dir.join("settings.json"),
             favorites: data_dir.join("favorites.json"),
+            searches: data_dir.join("searches.json"),
         }
     }
 
     pub fn load(&self) -> io::Result<(Settings, Vec<Favorite>)> {
         let settings = read(&self.settings)?.unwrap_or_default();
         Ok((settings, read(&self.favorites)?.unwrap_or_default()))
+    }
+
+    pub fn load_searches(&self) -> io::Result<Vec<String>> {
+        Ok(read(&self.searches)?.unwrap_or_default())
+    }
+
+    pub fn save_searches(&self, searches: &[String]) -> io::Result<()> {
+        write(&self.searches, searches)
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {

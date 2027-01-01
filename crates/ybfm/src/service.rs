@@ -55,7 +55,7 @@ fn serve(mut connection: Connection, handle: &Handle) -> io::Result<()> {
             Ok(Some(request)) => request,
             Ok(None) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                connection.send(&Response::Error(format!("请求无法识别：{e}")))?;
+                connection.send(&Response::Error(format!("无法识别的请求：{e}")))?;
                 continue;
             }
             Err(e) => return Err(e),

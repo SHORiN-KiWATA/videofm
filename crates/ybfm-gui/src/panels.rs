@@ -3,24 +3,16 @@
 use std::fmt::Display;
 
 use cpui::{
-    Align, Color, Container, CursorIcon, Font, IconName, Key, Rect, Sizing, Ui, accesskit::Role,
+    Align, Color, Container, CursorIcon, Font, IconName, Key, Rect, Sizing, Tone, Ui,
+    accesskit::Role,
 };
 use ybfm_core::protocol::{Mode, Request, TrackId};
-use ybfm_core::{EndBehavior, FavMode, FavScope, Favorite, Source, Theme, Track, format_time};
+use ybfm_core::{Appearance, EndBehavior, FavMode, FavScope, Favorite, Source, Track, format_time};
 
 use crate::covers::Size;
 use crate::draw::{self, Glyph};
 use crate::look::{Look, WHITE};
-use crate::{Gui, IconButton, Panel, activated, notify, system};
-
-const CHANNELS: [(&str, &str); 6] = [
-    ("日语流行", "日语流行"),
-    ("Lo-Fi 专注", "lofi"),
-    ("华语经典", "华语经典"),
-    ("古风器乐", "古风"),
-    ("夜间电子", "电子音乐"),
-    ("安静钢琴", "钢琴"),
-];
+use crate::{Gui, IconButton, MAX_CONTENT, Panel, activated, notify, system};
 
 enum Row {
     Group { name: String, count: usize },
@@ -31,14 +23,13 @@ impl Gui {
     pub(crate) fn panel(&mut self, ui: &mut Ui<'_>, panel: Panel) {
         let title = match panel {
             Panel::Onboarding => return self.onboarding(ui),
-            Panel::Search => "搜索随机 FM",
+            Panel::Search => "搜索",
             Panel::Info => "视频信息",
             Panel::Favorites => "收藏列表",
             Panel::Settings => "设置",
-            Panel::Timer => "定时",
+            Panel::Timer => "定时暂停",
             Panel::About => "关于",
         };
-        let count = self.status().favorites.len();
         ui.row()
             .w_fill()
             .h(32)
@@ -47,12 +38,7 @@ impl Gui {
             .justify_between()
             .drag_window()
             .children(|ui| {
-                ui.row().gap(6).children(|ui| {
-                    ui.text(title).text_size(16).font_semibold();
-                    if panel == Panel::Favorites && count > 0 {
-                        ui.text(count).text_size(14).muted().tabular_nums(true);
-                    }
-                });
+                ui.text(title).text_size(16).font_semibold();
                 let close = IconButton::new(&self.look, Glyph::Icon(IconName::Close), "关闭");
                 let close = close.size(32.0, 16.0).show(ui, &self.look);
                 if activated(ui, &close) {
@@ -85,26 +71,25 @@ impl Gui {
                 ui.column().w_fill().items_center().children(|ui| {
                     ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
                     ui.row().mt(18).children(|ui| {
-                        ui.text("选择你的音乐来源").text_size(22).font_semibold();
+                        ui.text("选择音源").text_size(22).font_semibold();
                     });
                     let copy = ui.column().w(280).mt(8);
                     copy.children(|ui| {
-                        let text =
-                            ui.text("支持多选。选好后输入关键词，即可直接开启随机 FM 播放。");
+                        let text = ui.text("可以多选，之后可在设置中更改。");
                         text.muted()
                             .w_fill()
                             .text_align(Align::Center)
                             .line_height(22);
                     });
                     ui.column().w_fill().mt(28).gap(10).children(|ui| {
-                        self.source_card(ui, Source::Bilibili, "华语、ACG、翻唱");
-                        self.source_card(ui, Source::Youtube, "全球曲库，需要安装 yt-dlp");
+                        self.source_card(ui, Source::Bilibili, "华语、ACG 和翻唱内容较多");
+                        self.source_card(ui, Source::Youtube, "全球音乐内容，需要安装 yt-dlp");
                     });
                 });
                 let settings = &self.status().settings;
                 let ready = settings.bilibili || settings.youtube;
                 if ui
-                    .button("开始听歌")
+                    .button("开始使用")
                     .primary()
                     .large()
                     .disabled(!ready)
@@ -165,7 +150,7 @@ impl Gui {
             Source::Youtube => settings.bilibili,
         };
         if !on && !other {
-            notify(ui, "至少需要保留一个音源");
+            notify(ui, Tone::Warning, "请至少保留一个音源");
             return;
         }
         self.change_settings(ui, |s| match source {
@@ -184,27 +169,67 @@ impl Gui {
             .icon(IconName::Search)
             .autofocus();
         let input = input
-            .placeholder("输入歌名、歌手或氛围，回车开始")
+            .placeholder("歌名、歌手或风格")
             .aria_label("关键词")
             .w_fill();
         if input.submitted() {
             start = Some(self.query.clone());
         }
-        ui.column().w_fill().mt(18).gap(8).children(|ui| {
-            caption(ui, "快速频道");
-            let current = match &self.status().mode {
-                Mode::Fm { query } => query.clone(),
-                Mode::Favorites { .. } => String::new(),
-            };
-            ui.grid_cols(3).w_fill().gap(8).children(|ui| {
-                for (name, query) in CHANNELS {
-                    let active = current == query;
-                    if chip(ui, &look, name, active) {
-                        start = Some(query.to_owned());
-                    }
+        let searches = self.status().searches.clone();
+        let mut forget = None;
+        ui.row()
+            .w_fill()
+            .h(28)
+            .mt(16)
+            .mb(4)
+            .justify_between()
+            .children(|ui| {
+                caption(ui, "搜索历史");
+                if !searches.is_empty() && ui.button("清空").ghost().small().clicked() {
+                    forget = Some(None);
                 }
             });
+        if searches.is_empty() {
+            ui.text("暂无搜索历史").text_size(12).muted();
+        }
+        ui.scroll().w_fill().h_fill().pb(14).children(|ui| {
+            for query in &searches {
+                let row = ui.row().w_fill().h(36).pl(10).pr(4).gap(10).rounded(10);
+                let row = row.hover(|s| s.bg(look.hover));
+                let mut removed = false;
+                let (_, row) = row.children_with_response(|ui| {
+                    ui.canvas(16, 16).pointer_events_none().paint(|p| {
+                        p.icon(IconName::Clock, Rect::new(0.0, 0.0, 16.0, 16.0), look.dim);
+                    });
+                    let name = ui.canvas(Sizing::FILL, 28).keys(&[Key::Enter, Key::Space]);
+                    let name = name.rounded(8).aria_role(Role::Button).aria_label(query);
+                    let name = name.paint(|p| {
+                        let (w, h) = p.size();
+                        let font = Font::ui(14.0);
+                        let text = shorten(query, |t| p.measure(font, t) <= w);
+                        p.text(font, (0.0, (h - 20.0) / 2.0), &text, look.ink);
+                    });
+                    if activated(ui, &name) {
+                        start = Some(query.clone());
+                    }
+                    let glyph = Glyph::Icon(IconName::Close);
+                    let remove = IconButton::new(&look, glyph, "删除记录").size(28.0, 14.0);
+                    let remove = remove.show(ui, &look);
+                    removed = activated(ui, &remove);
+                });
+                if row.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if removed {
+                    forget = Some(Some(query.clone()));
+                } else if row.clicked() {
+                    start = Some(query.clone());
+                }
+            }
         });
+        if let Some(query) = forget {
+            self.send(Request::ForgetSearches { query });
+        }
         if let Some(query) = start {
             self.query.clone_from(&query);
             self.start_fm(&query);
@@ -230,13 +255,14 @@ impl Gui {
         };
         let look = self.look;
         let id = TrackId::from(&track);
+        let room = (ui.window_size().0 - 44.0).clamp(0.0, MAX_CONTENT - 24.0);
         let keep = self.status().favorites.iter().any(|f| f.track.same(&track));
         let cover = self.covers().get(&track, Size::Large, keep);
         let (quality, description) = match self.details.get(&id) {
-            Some(Ok(d)) if d.description.is_empty() => (d.quality.clone(), "暂无视频简介".into()),
+            Some(Ok(d)) if d.description.is_empty() => (d.quality.clone(), "暂无简介".into()),
             Some(Ok(d)) => (d.quality.clone(), d.description.clone()),
-            Some(Err(e)) => ("未知".into(), format!("没有取到简介：{e}")),
-            None => ("正在读取…".into(), "正在读取…".into()),
+            Some(Err(e)) => ("未知".into(), format!("简介加载失败：{e}")),
+            None => ("正在加载…".into(), "正在加载…".into()),
         };
         ui.scroll()
             .w_fill()
@@ -247,7 +273,7 @@ impl Gui {
             .children(|ui| {
                 if let Some(cover) = cover {
                     let (w, h) = cover.bitmap.size();
-                    let k = (356.0 / w as f32).min(200.0 / h as f32);
+                    let k = (room / w as f32).min(room * 9.0 / 16.0 / h as f32);
                     let (w, h) = (w as f32 * k, h as f32 * k);
                     ui.row().w_fill().justify_center().children(|ui| {
                         ui.stack()
@@ -262,12 +288,16 @@ impl Gui {
                 card(ui, &look).children(|ui| {
                     let mut row = Rows::new(look);
                     row.show(ui, "标题", &track.title);
-                    row.show(ui, "UP 主 / 频道", &track.artist);
-                    row.show(ui, "来源平台", track.source.label());
-                    row.show(ui, "音频流", &quality);
+                    let author = match track.source {
+                        Source::Bilibili => "UP 主",
+                        Source::Youtube => "频道",
+                    };
+                    row.show(ui, author, &track.artist);
+                    row.show(ui, "音源", track.source.label());
+                    row.show(ui, "音质", &quality);
                     row.show(ui, "时长", format_time(track.duration));
                 });
-                caption(ui, "视频简介");
+                caption(ui, "简介");
                 card(ui, &look).py(12).children(|ui| {
                     ui.text(&description)
                         .muted()
@@ -276,14 +306,14 @@ impl Gui {
                         .selectable();
                 });
                 ui.row().w_fill().justify_center().gap(8).children(|ui| {
-                    if ui.button("打开原视频").clicked()
+                    if ui.button("在浏览器中打开").clicked()
                         && let Err(e) = system::open_url(&track.url)
                     {
-                        notify(ui, &format!("无法打开浏览器：{e}"));
+                        notify(ui, Tone::Danger, &format!("无法打开浏览器：{e}"));
                     }
                     if ui.button("复制链接").clicked() {
                         ui.copy_text(&track.url);
-                        notify(ui, "已复制视频链接");
+                        notify(ui, Tone::Success, "链接已复制");
                     }
                 });
             });
@@ -294,8 +324,8 @@ impl Gui {
     fn favorites(&mut self, ui: &mut Ui<'_>) {
         if self.status().favorites.is_empty() {
             ui.column().fill().pb(60).center().gap(4).children(|ui| {
-                ui.text("还没有收藏歌曲").font_medium();
-                ui.text("收藏后会自动按搜索关键词分组")
+                ui.text("暂无收藏").font_medium();
+                ui.text("收藏的歌曲会按搜索关键词自动分组")
                     .text_size(12)
                     .muted();
             });
@@ -356,52 +386,42 @@ impl Gui {
                     }
                 }
             }
-            if ui
-                .button("播放全部")
-                .primary()
-                .icon(IconName::Play)
-                .clicked()
-            {
-                self.play_favorites(None, None);
-            }
-            let looping = self.status().settings.fav_mode == FavMode::Loop;
-            let (icon, label) = match looping {
-                true => (IconName::Repeat, "列表循环"),
-                false => (IconName::ArrowDown, "顺序播放"),
-            };
-            if ui.button(label).icon(icon).clicked() {
-                let mode = if looping {
-                    FavMode::Sequential
-                } else {
-                    FavMode::Loop
+            if self.selecting {
+                ui.text(format_args!("已选 {} 首", self.selected.len()))
+                    .muted();
+            } else {
+                if ui
+                    .button("播放全部")
+                    .primary()
+                    .icon(IconName::Play)
+                    .clicked()
+                {
+                    self.play_favorites(None, None);
+                }
+                let looping = self.status().settings.fav_mode == FavMode::Loop;
+                let (icon, label) = match looping {
+                    true => (IconName::Repeat, "列表循环"),
+                    false => (IconName::ArrowDown, "顺序播放"),
                 };
-                self.change_settings(ui, |s| s.fav_mode = mode);
+                if ui.button(label).icon(icon).clicked() {
+                    let mode = if looping {
+                        FavMode::Sequential
+                    } else {
+                        FavMode::Loop
+                    };
+                    self.change_settings(ui, |s| s.fav_mode = mode);
+                }
             }
             ui.spacer();
             if self.selecting {
                 let count = self.selected.len();
-                let mut delete = tool(IconName::Trash, "删除选中项").color(look.danger);
+                let mut delete = tool(IconName::Trash, "取消收藏所选歌曲").color(look.danger);
                 delete.enabled = count > 0;
-                let delete = ui.stack().size(36, 36).children(|ui| {
-                    let response = delete.show(ui, &look);
-                    if count > 0 {
-                        let badge = ui.row().absolute().top(-4).right(-4).h(16).min_w(16).px(4);
-                        badge
-                            .center()
-                            .rounded_full()
-                            .bg(look.danger_solid)
-                            .children(|ui| {
-                                let text = ui.text(count).text_size(10).line_height(16);
-                                text.font_semibold().text_color(WHITE);
-                            });
-                    }
-                    response
-                });
+                let delete = delete.show(ui, &look);
                 if activated(ui, &delete) && count > 0 {
                     let tracks = self.selected.drain().collect();
                     self.selecting = false;
                     self.send(Request::RemoveFavorites { tracks });
-                    notify(ui, &format!("已删除 {count} 首收藏"));
                 }
             }
             let (icon, label) = match self.selecting {
@@ -558,14 +578,13 @@ impl Gui {
                     if activated(ui, &info) {
                         self.show_info(track.clone());
                     }
-                    let mut remove = small(IconName::Close, "移出收藏");
+                    let mut remove = small(IconName::Close, "取消收藏");
                     remove.lit = look.danger;
                     let remove = remove.show(ui, &look);
                     if activated(ui, &remove) {
                         self.send(Request::RemoveFavorites {
                             tracks: vec![id.clone()],
                         });
-                        notify(ui, "已移出收藏");
                     }
                 });
             }
@@ -617,7 +636,7 @@ impl Gui {
             .children(|ui| {
                 section(ui, &look, "音源", |ui, rows| {
                     for source in [Source::Bilibili, Source::Youtube] {
-                        let tip = "用于关键词搜索和随机 FM，至少保留一个音源。";
+                        let tip = "搜索和随机 FM 会使用已开启的音源。";
                         rows.setting(ui, source.label(), tip, |ui| {
                             let on = match source {
                                 Source::Bilibili => &mut s.bilibili,
@@ -630,17 +649,17 @@ impl Gui {
                 section(ui, &look, "播放", |ui, rows| {
                     rows.setting(
                         ui,
-                        "曲目结束动作",
-                        "一首播完之后继续播放，还是停住。",
+                        "单曲播完后",
+                        "播完一首后，继续播放下一首或暂停。",
                         |ui| {
                             segments(
                                 ui,
                                 &look,
-                                "曲目结束动作",
+                                "单曲播完后",
                                 &mut s.end_behavior,
                                 [
-                                    (EndBehavior::Loop, "自动续播"),
-                                    (EndBehavior::Pause, "播完暂停"),
+                                    (EndBehavior::Loop, "继续播放"),
+                                    (EndBehavior::Pause, "暂停"),
                                 ],
                             );
                         },
@@ -648,7 +667,7 @@ impl Gui {
                     rows.setting(
                         ui,
                         "收藏播放模式",
-                        "收藏全部播完之后从头再来，还是停住。",
+                        "收藏全部播完后，从头循环或停止播放。",
                         |ui| {
                             segments(
                                 ui,
@@ -662,39 +681,48 @@ impl Gui {
                             );
                         },
                     );
-                    let tip = "点击收藏列表里的歌曲时，播放它所在的分组，还是全部收藏。";
-                    rows.setting(ui, "收藏列表点击后播放", tip, |ui| {
+                    let tip = "点击收藏的歌曲后，播放所在分组或全部收藏。";
+                    rows.setting(ui, "收藏播放范围", tip, |ui| {
                         segments(
                             ui,
                             &look,
-                            "收藏列表点击后播放",
+                            "收藏播放范围",
                             &mut s.fav_scope,
                             [(FavScope::Group, "当前分组"), (FavScope::All, "全部收藏")],
                         );
                     });
                 });
                 section(ui, &look, "外观", |ui, rows| {
-                    let tip = "关闭后，主界面显示转动的黑胶唱片。";
+                    let tip = "关闭后，主界面显示黑胶唱片。";
                     rows.setting(ui, "显示视频封面", tip, |ui| {
                         ui.switch(&mut s.show_cover, "").aria_label("显示视频封面");
                     });
-                    rows.setting(ui, "界面主题", "切换深色或浅色界面。", |ui| {
-                        segments(
-                            ui,
-                            &look,
-                            "界面主题",
-                            &mut s.theme,
-                            [(Theme::Dark, "深色"), (Theme::Light, "浅色")],
-                        );
-                    });
+                    rows.setting(
+                        ui,
+                        "主题",
+                        "“跟随系统”会使用当前的 GTK 主题颜色。",
+                        |ui| {
+                            segments(
+                                ui,
+                                &look,
+                                "主题",
+                                &mut s.appearance,
+                                [
+                                    (Appearance::System, "跟随系统"),
+                                    (Appearance::Dark, "深色"),
+                                    (Appearance::Light, "浅色"),
+                                ],
+                            );
+                        },
+                    );
                 });
                 section(ui, &look, "通用", |ui, rows| {
                     rows.setting(
                         ui,
-                        "初始引导",
-                        "重新打开首次使用时的音源选择页。",
+                        "首次使用引导",
+                        "重新显示音源选择页。",
                         |ui| {
-                            if ui.button("重新打开").small().clicked() {
+                            if ui.button("打开").small().clicked() {
                                 self.open(Panel::Onboarding);
                             }
                         },
@@ -702,7 +730,7 @@ impl Gui {
                 });
             });
         if !s.bilibili && !s.youtube {
-            notify(ui, "至少需要保留一个音源");
+            notify(ui, Tone::Warning, "请至少保留一个音源");
         } else if s != before {
             self.change_settings(ui, |now| *now = s);
         }
@@ -728,7 +756,7 @@ impl Gui {
                         .children(|ui| {
                             let time = ui.text(format_time(left)).text_size(36).line_height(40);
                             time.tabular_nums(true);
-                            ui.text("后自动暂停").text_size(12).muted();
+                            ui.text("后暂停播放").text_size(12).muted();
                         });
                 });
                 if ui.button("取消定时").large().clicked() {
@@ -740,16 +768,14 @@ impl Gui {
                 let mut submitted = false;
                 ui.row().w_fill().gap(8).children(|ui| {
                     let input = ui.text_input(&mut self.minutes).autofocus().w_fill();
-                    let input = input
-                        .placeholder("分钟数（1–360）")
-                        .aria_label("定时分钟数");
+                    let input = input.placeholder("分钟（1–360）").aria_label("定时分钟数");
                     submitted = input.submitted();
-                    submitted |= ui.button("开始定时").primary().clicked();
+                    submitted |= ui.button("开始").primary().clicked();
                 });
                 if submitted {
                     match self.minutes.trim().parse::<u32>() {
                         Ok(n @ 1..=360) => minutes = Some(n),
-                        _ => notify(ui, "请输入 1 到 360 之间的分钟数"),
+                        _ => notify(ui, Tone::Warning, "请输入 1–360 之间的整数"),
                     }
                 }
                 ui.grid_cols(3).w_fill().gap(8).children(|ui| {
@@ -782,16 +808,16 @@ impl Gui {
                 ui.canvas(64, 64).paint(|p| draw::emblem(p, &look));
                 ui.column().items_center().mt(14).gap(4).children(|ui| {
                     ui.text("YBFM").text_size(22).font_semibold();
-                    ui.text("按关键词随机播放 Bilibili 和 YouTube 音乐").muted();
+                    ui.text("Bilibili 和 YouTube 随机音乐播放器").muted();
                 });
                 ui.column().w_fill().mt(24).children(|ui| {
                     card(ui, &look).children(|ui| {
                         let mut row = Rows::new(look);
                         row.show(ui, "版本", env!("CARGO_PKG_VERSION"));
-                        row.show(ui, "界面", "CPUI");
-                        row.show(ui, "播放", "mpv");
-                        row.show(ui, "给 AI 的说明", "ybfm guide");
-                        row.show(ui, "收藏封面", &folder);
+                        row.show(ui, "界面框架", "CPUI");
+                        row.show(ui, "播放组件", "mpv");
+                        row.show(ui, "AI 使用说明", "ybfm guide");
+                        row.show(ui, "封面缓存", &folder);
                     });
                 });
             });
@@ -804,6 +830,17 @@ fn caption(ui: &mut Ui<'_>, text: &str) {
 
 fn card<'u, 'a>(ui: &'u mut Ui<'a>, look: &Look) -> Container<'u, 'a> {
     ui.column().w_fill().px(14).rounded(14).bg(look.card)
+}
+
+/// 放不下时去掉末尾，换成省略号。
+fn shorten(text: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(text) {
+        return text.to_owned();
+    }
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    let cut = |i: usize| format!("{}…", text[..ends[i]].trim_end());
+    let n = (1..ends.len()).rev().find(|i| fits(&cut(*i))).unwrap_or(0);
+    cut(n)
 }
 
 fn chip(ui: &mut Ui<'_>, look: &Look, text: &str, active: bool) -> bool {
@@ -840,10 +877,14 @@ fn segments<T: Copy + PartialEq, const N: usize>(
     value: &mut T,
     items: [(T, &str); N],
 ) {
+    let width = if N > 2 { 58 } else { 70 };
     ui.row().p(3).rounded(10).bg(look.fill).children(|ui| {
         for (item, text) in items {
             let active = *value == item;
-            let canvas = ui.canvas(70, 26).keys(&[Key::Enter, Key::Space]).rounded(7);
+            let canvas = ui
+                .canvas(width, 26)
+                .keys(&[Key::Enter, Key::Space])
+                .rounded(7);
             let canvas = canvas.aria_role(Role::RadioButton).aria_label(text);
             let canvas = canvas.aria_description(label);
             let canvas = canvas.aria_value(if active { "已选中" } else { "未选中" });

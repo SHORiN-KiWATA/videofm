@@ -10,12 +10,16 @@ use ybfm_core::{Source, Track};
 /// 每个关键词最多翻到第几页。越往后越不相关。
 pub const MAX_PAGE: u32 = 5;
 
-/// 搜到的一首歌。
+/// 搜到的一首歌，按网站给出的相关度排列。
 #[derive(Debug, Clone)]
 pub struct Hit {
     pub track: Track,
     /// 播放量，不知道时为 0。
     pub plays: u64,
+    /// 标签和简介，用来判断是否与关键词相关。
+    pub about: String,
+    /// 网站归为教学或乐评，不是音乐本身。
+    pub talk: bool,
 }
 
 #[derive(Debug, Clone)]

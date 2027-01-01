@@ -1,4 +1,4 @@
-//! 颜色，取自定稿原型。
+//! 颜色。自带的深浅两套取自定稿原型，也可以换成系统的配色。
 
 use cpui::{Color, Theme};
 
@@ -6,7 +6,7 @@ const fn rgba(rgb: u32, a: f32) -> Color {
     Color::hex(rgb).alpha(a)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Look {
     pub top: Color,
     pub bottom: Color,
@@ -28,7 +28,7 @@ pub struct Look {
     pub shade: Color,
     /// 窗口顶部染上封面颜色的浓淡。
     pub wash: f32,
-    dark: bool,
+    pub dark: bool,
 }
 
 pub const BILIBILI: Color = Color::hex(0xfb7299);
@@ -83,6 +83,36 @@ pub const LIGHT: Look = Look {
 };
 
 impl Look {
+    /// 换成系统的窗口底色和文字颜色。
+    pub fn with_surface(mut self, window: Color, popover: Color, ink: Color) -> Self {
+        let solid = ink.alpha(1.0);
+        if self.dark {
+            (self.top, self.bottom) = (window.mix(solid, 0.03), window.mix(BLACK, 0.1));
+            self.card_solid = popover.mix(solid, 0.05);
+        } else {
+            (self.top, self.bottom) = (window.mix(WHITE, 0.4), window.mix(solid, 0.03));
+            self.card_solid = popover;
+        }
+        self.ink = ink;
+        self.dim = ink.alpha(ink.a * 0.68);
+        for (color, a) in [
+            (&mut self.fill, 0.075),
+            (&mut self.hover, 0.10),
+            (&mut self.rail, 0.14),
+            (&mut self.line, 0.09),
+            (&mut self.border, 0.12),
+        ] {
+            *color = solid.alpha(a);
+        }
+        self
+    }
+
+    pub fn with_accent(mut self, accent: Color, on_accent: Color) -> Self {
+        (self.accent, self.on_accent) = (accent, on_accent);
+        self.accent_soft = accent.alpha(if self.dark { 0.22 } else { 0.16 });
+        self
+    }
+
     /// 现成控件用的主题。
     pub fn theme(&self) -> Theme {
         let mut t = if self.dark {

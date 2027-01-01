@@ -68,7 +68,9 @@ pub enum EndBehavior {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum Theme {
+pub enum Appearance {
+    /// 跟随系统的 GTK 配色。
+    System,
     Dark,
     Light,
 }
@@ -82,7 +84,7 @@ pub struct Settings {
     pub fav_mode: FavMode,
     pub fav_scope: FavScope,
     pub end_behavior: EndBehavior,
-    pub theme: Theme,
+    pub appearance: Appearance,
     pub show_cover: bool,
     pub volume: u8,
     pub muted: bool,
@@ -97,7 +99,7 @@ impl Default for Settings {
             fav_mode: FavMode::Loop,
             fav_scope: FavScope::Group,
             end_behavior: EndBehavior::Loop,
-            theme: Theme::Dark,
+            appearance: Appearance::System,
             show_cover: true,
             volume: 75,
             muted: false,

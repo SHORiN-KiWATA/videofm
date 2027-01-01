@@ -179,7 +179,7 @@ impl Link {
             let result = match connect().and_then(|mut c| c.request(&request)) {
                 Ok(Response::Details(details)) => Ok(details),
                 Ok(Response::Error(e)) => Err(e),
-                Ok(Response::Ok(_)) => Err("后台的回复不正确".into()),
+                Ok(Response::Ok(_)) => Err("后台返回了无效数据".into()),
                 Err(e) => Err(e.to_string()),
             };
             let _ = sender.send(Event::Details(track, result));

@@ -74,7 +74,7 @@ impl Player {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         let (child, stream) = channel::spawn(&mut command).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error("没有找到 mpv，请先安装".into()),
+            std::io::ErrorKind::NotFound => Error("未找到 mpv，请先安装".into()),
             _ => Error(format!("mpv 启动失败：{e}")),
         })?;
         let pending = Pending::new(Mutex::new(Some(HashMap::new())));
@@ -208,7 +208,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn gone() -> Error {
-    Error("mpv 已经退出".into())
+    Error("mpv 已退出".into())
 }
 
 fn read_loop(stream: channel::Stream, pending: &Pending, events: &Sender<Event>) {

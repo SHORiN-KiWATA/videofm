@@ -42,6 +42,10 @@ pub enum Request {
     SetSettings {
         settings: Settings,
     },
+    /// 删除一条搜索历史，不指定则全部清空。
+    ForgetSearches {
+        query: Option<String>,
+    },
     /// 多少分钟后暂停，0 为取消。
     Timer {
         minutes: u32,
@@ -114,6 +118,9 @@ pub struct Status {
     /// 当前歌曲是否已收藏。
     pub favorite: bool,
     pub favorites: Vec<Favorite>,
+    /// 搜索过的关键词，最近的在前。
+    #[serde(default)]
+    pub searches: Vec<String>,
     pub settings: Settings,
     /// 定时暂停剩余和总共的秒数。
     pub timer: Option<(u32, u32)>,

@@ -15,24 +15,25 @@ use crate::service;
 
 const GUIDE: &str = include_str!("guide.md");
 const HELP: &str = "\
-ybfm：按关键词随机播放 Bilibili 和 YouTube 音乐
+ybfm：Bilibili 和 YouTube 随机音乐播放器
 
 用法：ybfm <命令> [--json] [--no-wait]
 
   gui              打开界面
   fm [关键词]      开始随机 FM
-  status           播放状态
+  status           查看播放状态
   play / pause / toggle / next / prev
   seek <位置>      90、1:30、+15、-15
   volume [音量]    0 到 100、+10、-10
   mute             静音或取消静音
   timer <分钟>     定时暂停，0 为取消
-  info             当前视频的信息和简介
+  info             查看当前视频的信息和简介
   fav              收藏或取消收藏当前歌曲
   favs [play|remove|rename]
+  history [clear]  查看或清空搜索历史
   set [名称 值]    查看或修改设置
   quit             停止播放并退出后台
-  guide            给 AI Agent 的完整说明
+  guide            查看供 AI Agent 使用的完整说明
 ";
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -89,7 +90,7 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("gui", []) => gui(cli.paths),
         ("fm", words) => {
             if let Some(option) = words.iter().find(|w| w.starts_with("--") && !literal) {
-                return usage(format!("不认识的选项：{option}"));
+                return usage(format!("未知选项：{option}"));
             }
             cli.play(Request::Fm {
                 query: words.join(" "),
@@ -107,21 +108,23 @@ pub fn run(args: Vec<String>) -> Outcome {
         ("mute", []) => cli.change(|s| s.muted = !s.muted),
         ("timer", [minutes]) => match minutes.parse() {
             Ok(minutes) => cli.act(Request::Timer { minutes }),
-            Err(_) => usage("定时要写分钟数"),
+            Err(_) => usage("请输入定时的分钟数"),
         },
         ("info", []) => cli.info(),
         ("fav", []) => cli.act(Request::ToggleFavorite),
         ("favs", rest) => cli.favorites(rest),
+        ("history", []) => cli.history(),
+        ("history", ["clear"]) => cli.act(Request::ForgetSearches { query: None }),
         ("set", rest) => cli.set(rest),
         ("quit", []) => cli.quit(),
-        _ => usage(format!("命令不正确：{}", words.join(" "))),
+        _ => usage(format!("未知命令：{}", words.join(" "))),
     }
 }
 
 fn gui(paths: Paths) -> Outcome {
-    let covers = paths.covers();
+    let (covers, config) = (paths.covers(), paths.user_config.clone());
     let connect = move || service::connect(&paths);
-    ybfm_gui::run(Arc::new(connect), covers).map_err(Failure::Failed)
+    ybfm_gui::run(Arc::new(connect), covers, config).map_err(Failure::Failed)
 }
 
 /// 输出到已经关闭的管道（例如 `| head`）时不报错。
@@ -137,7 +140,7 @@ impl Cli {
         match connection.request(request)? {
             Response::Ok(status) => Ok(*status),
             Response::Error(e) => Err(Failure::Failed(e)),
-            Response::Details(_) => Err(Failure::Failed("后台的回复不正确".into())),
+            Response::Details(_) => Err(Failure::Failed("后台返回了无效数据".into())),
         }
     }
 
@@ -153,7 +156,7 @@ impl Cli {
         let end = Instant::now() + WAIT;
         while self.wait && status.playback == Playback::Loading {
             if Instant::now() > end {
-                return Err(Failure::Failed("等了 30 秒还没有出声，仍在继续尝试".into()));
+                return Err(Failure::Failed("30 秒内未能开始播放，后台仍在尝试".into()));
             }
             thread::sleep(Duration::from_millis(50));
             status = self.ask(&mut connection, &Request::Status)?;
@@ -187,7 +190,7 @@ impl Cli {
                 self.show(&status)
             }
             Err(_) if self.json => print("{\"playback\":\"stopped\"}\n"),
-            Err(_) => print("没有在播放\n"),
+            Err(_) => print("当前没有播放\n"),
         }
     }
 
@@ -205,7 +208,7 @@ impl Cli {
     fn seek(&self, to: &str) -> Outcome {
         let (sign, text) = split_sign(to);
         let Some(seconds) = parse_time(text) else {
-            return usage("位置要写成 90、1:30、+15 或 -15");
+            return usage("位置格式应为 90、1:30、+15 或 -15");
         };
         let mut connection = service::connect(&self.paths)?;
         let now = match sign {
@@ -219,6 +222,18 @@ impl Cli {
         };
         let status = self.ask(&mut connection, &Request::Seek { seconds })?;
         self.show(&status)
+    }
+
+    fn history(&self) -> Outcome {
+        let mut connection = service::connect(&self.paths)?;
+        let searches = self.ask(&mut connection, &Request::Status)?.searches;
+        if self.json {
+            self.print_json(&searches)
+        } else if searches.is_empty() {
+            print("暂无搜索历史\n")
+        } else {
+            print(&format!("{}\n", searches.join("\n")))
+        }
     }
 
     fn change(&self, change: impl FnOnce(&mut Settings)) -> Outcome {
@@ -239,10 +254,10 @@ impl Cli {
     fn volume(&self, to: &str) -> Outcome {
         let (sign, text) = split_sign(to);
         let Ok(amount) = text.parse::<i32>() else {
-            return usage("音量要写成 0 到 100，或者 +10、-10");
+            return usage("音量格式应为 0 到 100，或 +10、-10");
         };
         if !(0..=100).contains(&amount) {
-            return usage("音量在 0 到 100 之间");
+            return usage("音量应在 0 到 100 之间");
         }
         self.change(|s| {
             let now = i32::from(s.volume);
@@ -267,7 +282,7 @@ impl Cli {
             ["end", "pause"] => self.change(|s| s.end_behavior = EndBehavior::Pause),
             ["favs", "loop"] => self.change(|s| s.fav_mode = FavMode::Loop),
             ["favs", "sequential"] => self.change(|s| s.fav_mode = FavMode::Sequential),
-            _ => usage("设置不正确，可用的有 source、end、favs"),
+            _ => usage("设置名称或值无效，可用名称为 source、end 和 favs"),
         }
     }
 
@@ -301,7 +316,7 @@ impl Cli {
         let mut connection = service::connect(&self.paths)?;
         let status = self.ask(&mut connection, &Request::Status)?;
         let Some(track) = status.track else {
-            return Err(Failure::Failed("还没有播放歌曲".into()));
+            return Err(Failure::Failed("当前没有播放歌曲".into()));
         };
         let request = Request::Describe {
             track: TrackId::from(&track),
@@ -309,7 +324,7 @@ impl Cli {
         let details = match connection.request(&request)? {
             Response::Details(details) => details,
             Response::Error(e) => return Err(Failure::Failed(e)),
-            Response::Ok(_) => return Err(Failure::Failed("后台的回复不正确".into())),
+            Response::Ok(_) => return Err(Failure::Failed("后台返回了无效数据".into())),
         };
         if self.json {
             return self.print_json(&json!({ "track": track, "details": details }));
@@ -337,12 +352,12 @@ impl Cli {
             let index = text.parse::<usize>().ok().and_then(|n| n.checked_sub(1));
             match index.and_then(|i| list.get(i)) {
                 Some(favorite) => Ok(TrackId::from(&favorite.track)),
-                None => Err(Failure::Failed(format!("没有编号为 {text} 的收藏"))),
+                None => Err(Failure::Failed(format!("未找到编号为 {text} 的收藏"))),
             }
         };
         match args {
             [] if self.json => self.print_json(&list),
-            [] if list.is_empty() => print("还没有收藏\n"),
+            [] if list.is_empty() => print("暂无收藏\n"),
             [] => {
                 let lines: String = list
                     .iter()
@@ -384,7 +399,7 @@ impl Cli {
                 if self.json {
                     print("{}\n")
                 } else {
-                    print(&format!("已移除 {count} 首\n"))
+                    print(&format!("已取消收藏 {count} 首\n"))
                 }
             }
             ["rename", from, to] => {
@@ -396,7 +411,7 @@ impl Cli {
                     print("已重命名\n")
                 }
             }
-            _ => usage("favs 的用法不正确"),
+            _ => usage("favs 的参数无效"),
         }
     }
 }
@@ -429,7 +444,7 @@ fn describe(status: &Status) -> String {
         text += &format!("{} 后暂停\n", format_time(left));
     }
     if let Some(error) = &status.error {
-        text += &format!("最近的错误：{error}\n");
+        text += &format!("最近一次错误：{error}\n");
     }
     text
 }
