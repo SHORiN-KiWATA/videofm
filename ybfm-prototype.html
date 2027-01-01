@@ -1,0 +1,3598 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>YBFM · 极简音乐电台原型 (CPUI / NSH 规范)</title>
+  <style>
+    /* 封面取色：登记成颜色类型，换歌时才能平滑过渡 */
+    @property --tint {
+      syntax: "<color>";
+      inherits: true;
+      initial-value: #4d6b88;
+    }
+
+    :root {
+      /* Liuyue / simi Dark (Matugen) default */
+      --bg-a: #232a31;
+      --bg-b: #181c20;
+      --page-bg: #101317;
+      --ink: #e0e3e8;
+      --dim: rgba(224, 227, 232, 0.64);
+      --faint: rgba(224, 227, 232, 0.38);
+      --accent: #98ccf9;
+      --on-accent: #003350;
+      --accent-soft: rgba(152, 204, 249, 0.22);
+      --card: rgba(0, 0, 0, 0.20);
+      --card-solid: #262d34;
+      --fill: rgba(224, 227, 232, 0.075);
+      --hover: rgba(224, 227, 232, 0.10);
+      --fill-hover: rgba(224, 227, 232, 0.14);
+      --rail: rgba(224, 227, 232, 0.14);
+      --line: rgba(224, 227, 232, 0.09);
+      --border: rgba(224, 227, 232, 0.12);
+      --edge-light: rgba(255, 255, 255, 0.07);
+      --danger: #f28b82;
+      --danger-solid: #b3423a;
+      --heart: #f27ba3;
+      --bili: #fb7299;
+      --yt: #ff5252;
+      --shadow: 0 32px 72px -12px rgba(0, 0, 0, 0.58), 0 2px 8px rgba(0, 0, 0, 0.26);
+      --menu-shadow: 0 16px 40px -6px rgba(0, 0, 0, 0.52), 0 2px 6px rgba(0, 0, 0, 0.22);
+      --knob-shadow: 0 1px 3px rgba(0, 0, 0, 0.38);
+      --tint-wash: 11%;      /* 窗口顶部染上封面颜色的浓淡，0% 就是不染 */
+      --tint-shadow: 46%;    /* 封面影子里封面颜色的比例 */
+      --cover-shade: rgba(0, 0, 0, 0.62);
+
+      --r-win: 16px;
+      --r-card: 14px;
+      --r-ctrl: 12px;
+      --r-item: 10px;
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      --font: "Inter", "Adwaita Sans", "Noto Sans CJK SC", system-ui, -apple-system, sans-serif;
+    }
+
+    html[data-theme="light"] {
+      /* Liuyue / simi Light (Airy) */
+      --bg-a: #fbfdff;
+      --bg-b: #dfeaf4;
+      --page-bg: #cfdbe6;
+      --ink: #1c242c;
+      --dim: #4c5965;
+      --faint: rgba(28, 36, 44, 0.42);
+      --accent: #1b6acb;
+      --on-accent: #ffffff;
+      --accent-soft: rgba(28, 113, 216, 0.16);
+      --card: rgba(255, 255, 255, 0.66);
+      --card-solid: #fafcfe;
+      --fill: rgba(28, 49, 76, 0.07);
+      --hover: rgba(28, 49, 76, 0.08);
+      --fill-hover: rgba(28, 49, 76, 0.12);
+      --rail: rgba(28, 49, 76, 0.13);
+      --line: rgba(28, 36, 44, 0.08);
+      --border: rgba(28, 36, 44, 0.12);
+      --edge-light: rgba(255, 255, 255, 0.9);
+      --danger: #b81824;
+      --danger-solid: #c01c28;
+      --heart: #dd3f76;
+      --bili: #fb7299;
+      --yt: #ff5252;
+      --shadow: 0 28px 60px -12px rgba(28, 49, 76, 0.28), 0 2px 8px rgba(28, 49, 76, 0.08);
+      --menu-shadow: 0 14px 36px -6px rgba(28, 49, 76, 0.26), 0 2px 6px rgba(28, 49, 76, 0.08);
+      --knob-shadow: 0 1px 3px rgba(28, 49, 76, 0.34);
+      --tint-wash: 9%;
+      --tint-shadow: 58%;
+      --cover-shade: rgba(28, 49, 76, 0.44);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: var(--font);
+      font-size: 14px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 20% 15%, var(--accent-soft), transparent 45%),
+        var(--page-bg);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 18px 16px;
+    }
+
+    button, input { font-family: inherit; }
+    button { -webkit-appearance: none; appearance: none; }
+
+    /* 键盘走到哪里，哪里有一圈；鼠标点击不出现 */
+    :focus { outline: none; }
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    /* Subtle prototype helper strip above the window */
+    .proto-bar {
+      width: 100%;
+      max-width: 400px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+      font-size: 12px;
+      color: color-mix(in srgb, var(--ink) 78%, transparent);
+    }
+
+    .proto-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+
+    .proto-btn {
+      border: none;
+      background: var(--fill);
+      color: inherit;
+      font-size: 12px;
+      padding: 5px 11px;
+      border-radius: 9999px;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .proto-btn:hover { background: var(--fill-hover); color: var(--ink); }
+
+    /* Main MP3 Window (Liuyue centered compact window) */
+    .app-window {
+      --win-bg:
+        radial-gradient(130% 62% at 50% -6%, color-mix(in srgb, var(--tint) var(--tint-wash), transparent), transparent 100%),
+        linear-gradient(180deg, var(--bg-a) 0%, var(--bg-b) 100%);
+      /* 外圈一条细线，顶边多一道光；面板盖上来时自己也画一圈 */
+      --ring: inset 0 0 0 1px var(--border), inset 0 1px 0 var(--edge-light);
+      position: relative;
+      width: 100%;
+      max-width: 400px;
+      min-height: 548px;
+      background: var(--win-bg);
+      border-radius: var(--r-win);
+      box-shadow: var(--ring), var(--shadow);
+      /* 不在这里裁切：里面没有东西会超出去，超椭圆的裁切每帧都要多花处理器 */
+      display: flex;
+      flex-direction: column;
+      user-select: none;
+      transition: --tint 700ms ease;
+    }
+
+    /* Compact Top Drag Strip (just enough margin to drag the window) */
+    .drag-strip {
+      height: 24px;
+      width: 100%;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      padding: 0 22px;
+      cursor: grab;
+    }
+
+    .drag-strip:active { cursor: grabbing; }
+
+    /* 倒计时收进拖动条的高度里，不再压到封面 */
+    .timer-pill {
+      position: relative;
+      display: none;
+      align-items: center;
+      height: 18px;
+      padding: 0 8px;
+      margin-right: -8px;
+      border: none;
+      border-radius: 9999px;
+      background: transparent;
+      color: var(--accent);
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+
+    .timer-pill::after { content: ""; position: absolute; inset: -3px -8px; }
+    .timer-pill:hover { background: var(--fill); }
+    .timer-pill.visible { display: inline-flex; }
+
+    /* Liuyue icon-only button: 32px, circle hover only */
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      margin-right: -8px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--dim);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      cursor: pointer;
+      transition: background 120ms ease, transform 160ms var(--ease), color 120ms ease;
+    }
+
+    .icon-btn:hover { background: var(--hover); color: var(--ink); }
+    .icon-btn:active { transform: scale(0.92); }
+    .icon-btn svg { width: 16px; height: 16px; }
+
+    /* Main Centered MP3 Player Body */
+    .player-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 0 22px 20px;
+    }
+
+    /* Dynamic Cover Stage: keeps lower controls stable while cover morphs to actual image ratio */
+    .cover-stage {
+      width: 100%;
+      height: 204px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .cover-wrap {
+      position: relative;
+      width: 356px;
+      height: 200px;
+      max-width: 100%;
+      max-height: 204px;
+      border-radius: var(--r-card);
+      overflow: hidden;
+      background: var(--card);
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.20),
+        0 20px 36px -14px color-mix(in srgb, var(--tint) var(--tint-shadow), var(--cover-shade));
+      flex-shrink: 0;
+      transition:
+        width 360ms var(--ease),
+        height 360ms var(--ease),
+        transform 420ms var(--ease),
+        opacity 240ms ease;
+    }
+
+    /* 封面内侧一圈细光，深色封面不会和窗口糊在一起 */
+    .cover-wrap::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
+      pointer-events: none;
+    }
+
+    .cover-wrap.ratio-16-9 { width: 356px; height: 200px; }
+    .cover-wrap.ratio-4-3  { width: 272px; height: 204px; }
+    .cover-wrap.ratio-1-1  { width: 204px; height: 204px; }
+    .cover-wrap.hidden { display: none; }
+    .cover-wrap.is-playing { transform: scale(1); }
+    .cover-wrap.is-paused { transform: scale(0.965); }
+
+    #infoCoverWrap { box-shadow: none; }
+
+    .cover-art { width: 100%; height: 100%; display: block; }
+    .cover-art.leaving { position: absolute; inset: 0; }
+
+    /* Minimalist Vinyl Record Mode (when Show Cover is OFF) */
+    .vinyl-stage {
+      position: relative;
+      width: 204px;
+      height: 204px;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .vinyl-stage.visible { display: flex; }
+
+    /* 影子和反光留在原地，只有唱片在转，光才像是从屋里照过来的 */
+    .vinyl-stage::before,
+    .vinyl-stage::after {
+      content: "";
+      position: absolute;
+      inset: 4px;
+      border-radius: 50%;
+      pointer-events: none;
+    }
+
+    .vinyl-stage::before {
+      box-shadow:
+        0 1px 2px rgba(0, 0, 0, 0.28),
+        0 20px 36px -12px color-mix(in srgb, var(--tint) 24%, var(--cover-shade));
+    }
+
+    .vinyl-stage::after {
+      background: conic-gradient(from 20deg,
+        transparent 0deg, rgba(255, 255, 255, 0.15) 26deg, transparent 58deg,
+        transparent 180deg, rgba(255, 255, 255, 0.11) 206deg, transparent 240deg);
+    }
+
+    .vinyl-disc {
+      width: 196px;
+      height: 196px;
+      border-radius: 50%;
+      animation: vinylSpin 14s linear infinite;
+      animation-play-state: paused;
+    }
+
+    .vinyl-stage.is-playing .vinyl-disc { animation-play-state: running; }
+
+    @keyframes vinylSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+
+    /* 唱臂：停下时搁在盘外，播放时落在唱纹上，随进度从外圈走到内圈 */
+    .vinyl-arm {
+      position: absolute;
+      z-index: 1;
+      top: 0;
+      right: 0;
+      width: 40px;
+      height: 124px;
+      transform-origin: 20px 20px;
+      transform: rotate(-14deg);
+      transition: transform 620ms var(--ease);
+      pointer-events: none;
+    }
+
+    .vinyl-stage.is-playing .vinyl-arm { transform: rotate(var(--arm, 0deg)); }
+
+    .source-tag {
+      position: absolute;
+      right: 10px;
+      bottom: 10px;
+      height: 22px;
+      padding: 0 9px 0 8px;
+      border-radius: 9999px;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 1;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      color: #ffffff;
+      background: rgba(12, 14, 18, 0.58);
+    }
+
+    .source-tag::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--yt);
+    }
+
+    .source-tag.bili::before { background: var(--bili); }
+
+    /* Track Title & Artist (Liuyue typography: 16px bold + 14px dim) */
+    .track-meta { width: 100%; text-align: center; margin-top: 20px; }
+
+    .track-title {
+      font-size: 16px;
+      font-weight: 600;
+      line-height: 24px;
+      color: var(--ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .track-artist {
+      margin-top: 2px;
+      font-size: 14px;
+      line-height: 20px;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Audio Visualizer (top of lower control stack) */
+    .viz-box {
+      width: 100%;
+      height: 48px;
+      margin-top: 18px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    #vizCanvas { width: 100%; height: 48px; display: block; }
+
+    /* Zone 1: Action Row (收藏 · 视频信息 · 搜索 · 菜单) */
+    /* 两排按钮都往外放 10px：图标的边和封面、时间的边对齐 */
+    .action-row,
+    .transport-row {
+      width: calc(100% + 20px);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    /* 中间两个和下一排的上一首、下一首同一条竖线 */
+    .action-row {
+      display: grid;
+      grid-template-columns: 40px 1fr 40px 104px 40px 1fr 40px;
+      margin-top: 18px;
+    }
+
+    .action-row > :nth-child(2) { grid-column: 3; }
+    .action-row > :nth-child(3) { grid-column: 5; }
+    .action-row > :nth-child(4) { grid-column: 7; }
+
+    .menu-anchor,
+    .vol-anchor {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .action-btn {
+      position: relative;
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--dim);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, transform 160ms var(--ease);
+    }
+
+    .action-btn:hover,
+    .action-btn[aria-expanded="true"] { background: var(--hover); color: var(--ink); }
+    .action-btn:active { transform: scale(0.92); }
+    .action-btn svg { width: 20px; height: 20px; stroke-width: 1.75; }
+    .action-btn.fav-active,
+    .action-btn.fav-active:hover { color: var(--heart); }
+
+    .action-btn .count-dot {
+      position: absolute;
+      top: 3px;
+      left: 23px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 9999px;
+      background: color-mix(in srgb, var(--ink) 20%, var(--bg-b));
+      box-shadow: 0 0 0 2px var(--bg-b);
+      color: var(--ink);
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .action-btn .count-dot:empty { display: none; }
+
+    /* Floating Vertical Volume Popover (opens upward from Action Row) */
+    .vol-popover {
+      position: absolute;
+      bottom: 46px;
+      right: -2px;
+      transform: scale(0.94);
+      transform-origin: bottom center;
+      width: 44px;
+      padding: 12px 0 14px;
+      border-radius: var(--r-win);
+      background: var(--card-solid);
+      box-shadow: inset 0 0 0 1px var(--border), var(--menu-shadow);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      opacity: 0;
+      visibility: hidden;
+      z-index: 24;
+      /* 收起前等一小会儿，指针划出去一点也不会马上没掉 */
+      transition: opacity 120ms ease 160ms, transform 120ms ease 160ms, visibility 0s linear 280ms;
+    }
+
+    /* Hover bridge between volume icon and upward popover */
+    .vol-popover::after {
+      content: "";
+      position: absolute;
+      bottom: -10px;
+      left: 0;
+      right: 0;
+      height: 12px;
+    }
+
+    .vol-anchor:hover .vol-popover,
+    .vol-anchor:has(:focus-visible) .vol-popover,
+    .vol-anchor.vol-open .vol-popover {
+      opacity: 1;
+      visibility: visible;
+      transform: scale(1);
+      transition: opacity 100ms ease, transform 150ms var(--ease), visibility 0s;
+    }
+
+    .vol-val {
+      font-size: 12px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      line-height: 1;
+    }
+
+    .vol-track {
+      position: relative;
+      width: 24px;
+      height: 106px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      touch-action: none;
+    }
+
+    .vol-rail {
+      position: relative;
+      width: 6px;
+      height: 100%;
+      border-radius: 9999px;
+      background: var(--rail);
+      overflow: hidden;
+      display: flex;
+      align-items: flex-end;
+    }
+
+    .vol-fill { width: 100%; height: 75%; border-radius: 9999px; background: var(--accent); }
+
+    .vol-thumb {
+      position: absolute;
+      left: 50%;
+      bottom: 75%;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #ffffff;
+      transform: translate(-50%, 50%);
+      transition: transform 160ms var(--ease);
+      pointer-events: none;
+      box-shadow: var(--knob-shadow);
+    }
+
+    .vol-track.dragging .vol-thumb { transform: translate(-50%, 50%) scale(1.14); }
+
+    /* Progress Bar Row (NetEase-style inline timestamps + 5px rail) */
+    .progress-area {
+      width: 100%;
+      margin-top: 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .time-txt {
+      font-size: 12px;
+      color: var(--dim);
+      font-variant-numeric: tabular-nums;
+      min-width: 36px;
+      flex-shrink: 0;
+    }
+
+    .time-txt.right { text-align: right; }
+
+    .progress-track {
+      position: relative;
+      flex: 1;
+      height: 24px;
+      border-radius: 9999px;
+      display: flex;
+      align-items: center;
+      cursor: pointer;
+      touch-action: none;
+    }
+
+    .progress-rail {
+      width: 100%;
+      height: 5px;
+      border-radius: 9999px;
+      background: var(--rail);
+      overflow: hidden;
+    }
+
+    .progress-fill { height: 100%; width: 0%; border-radius: 9999px; background: var(--accent); }
+
+    /* 滑块平时收起，指针靠近、键盘选中或拖动时才出来 */
+    .progress-thumb {
+      position: absolute;
+      top: 50%;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: #ffffff;
+      transform: translate(-50%, -50%) scale(0.3);
+      opacity: 0;
+      transition: transform 180ms var(--ease), opacity 120ms ease;
+      pointer-events: none;
+      box-shadow: var(--knob-shadow);
+    }
+
+    .progress-track:hover .progress-thumb,
+    .progress-track:focus-visible .progress-thumb { transform: translate(-50%, -50%) scale(1); opacity: 1; }
+    .progress-track.dragging .progress-thumb { transform: translate(-50%, -50%) scale(1.14); opacity: 1; }
+
+    /* Zone 2: Bottom Bar (左下收藏列表 · 中间播放控制 · 右下音量) */
+    .transport-row { margin-top: 16px; }
+    .transport-core { display: flex; align-items: center; gap: 20px; }
+
+    .skip-btn {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, transform 160ms var(--ease);
+    }
+
+    .skip-btn:hover { background: var(--hover); }
+    .skip-btn:active { transform: scale(0.9); }
+    .skip-btn svg { width: 24px; height: 24px; }
+
+    .play-btn {
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      border: none;
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0) 70%), var(--accent);
+      color: var(--on-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.2),
+        0 10px 20px -8px color-mix(in srgb, var(--accent) 42%, rgba(0, 0, 0, 0.5));
+      transition: transform 200ms var(--ease), filter 120ms ease;
+    }
+
+    .play-btn:hover { filter: brightness(1.06); }
+    .play-btn:active { transform: scale(0.94); }
+    .play-btn svg { width: 26px; height: 26px; }
+
+    /* Top-right ⋮ Menu (Liuyue: instant open, 120ms scale 0.95 + fade on close) */
+    .menu-backdrop { position: absolute; inset: 0; z-index: 20; display: none; }
+    .menu-backdrop.open { display: block; }
+
+    .dropdown-menu {
+      position: absolute;
+      bottom: 46px;
+      right: 0;
+      width: 168px;
+      padding: 6px;
+      border-radius: var(--r-win);
+      background: var(--card-solid);
+      box-shadow: inset 0 0 0 1px var(--border), var(--menu-shadow);
+      transform-origin: bottom right;
+      z-index: 25;
+      display: none;
+    }
+
+    .dropdown-menu.open { display: block; opacity: 1; transform: scale(1); }
+
+    .dropdown-menu.closing {
+      display: block;
+      opacity: 0;
+      transform: scale(0.95);
+      transition: opacity 120ms ease-out, transform 120ms ease-out;
+      pointer-events: none;
+    }
+
+    .menu-item {
+      width: 100%;
+      height: 32px;
+      padding: 0 10px;
+      border: none;
+      border-radius: var(--r-item);
+      background: transparent;
+      color: var(--ink);
+      font-size: 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      cursor: pointer;
+      text-align: left;
+    }
+
+    .menu-item:hover,
+    .menu-item:focus-visible { background: var(--hover); outline: none; }
+    .menu-item svg { width: 16px; height: 16px; color: var(--dim); flex-shrink: 0; }
+
+    .menu-countdown {
+      margin-left: auto;
+      font-size: 12px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+      color: var(--accent);
+    }
+
+    .menu-countdown:empty { display: none; }
+
+    /* Timer Overlay & Circular Progress Ring */
+    .timer-body {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 24px;
+      padding: 0 0 32px;
+    }
+
+    .timer-ring-box {
+      display: none;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      width: 196px;
+      height: 196px;
+    }
+
+    .timer-ring-box.visible { display: flex; animation: panelIn 220ms var(--ease); }
+    .timer-ring-svg { width: 196px; height: 196px; transform: rotate(-90deg); }
+    .timer-ring-bg { fill: none; stroke: var(--rail); stroke-width: 4; }
+
+    .timer-ring-fg {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 4;
+      stroke-linecap: round;
+      transition: stroke-dashoffset 260ms linear;
+    }
+
+    .timer-ring-center {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      pointer-events: none;
+    }
+
+    .timer-ring-time {
+      font-size: 36px;
+      font-weight: 400;
+      line-height: 1.1;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    .timer-ring-sub { font-size: 12px; color: var(--dim); }
+
+    .timer-input-card {
+      width: 100%;
+      background: var(--card);
+      border-radius: var(--r-card);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      animation: panelIn 180ms var(--ease);
+    }
+
+    .timer-input-card.hidden { display: none; }
+
+    .custom-min-input::-webkit-outer-spin-button,
+    .custom-min-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+
+    .custom-min-input {
+      -moz-appearance: textfield;
+      appearance: textfield;
+      flex: 1;
+      min-width: 0;
+      height: 36px;
+      padding: 0 12px;
+      border: none;
+      border-radius: var(--r-item);
+      background: var(--fill);
+      color: var(--ink);
+      font-size: 14px;
+      text-align: left;
+    }
+
+    .custom-min-input::placeholder,
+    .search-input::placeholder { color: var(--dim); opacity: 1; }
+
+    .timer-form-row { display: flex; align-items: center; gap: 8px; }
+    .timer-presets-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+
+    .timer-cancel-btn {
+      height: 36px;
+      padding: 0 28px;
+      border-radius: 9999px;
+      border: none;
+      background: var(--fill);
+      color: var(--danger);
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      display: none;
+      transition: background 120ms ease, transform 160ms var(--ease);
+    }
+
+    .timer-cancel-btn:hover { background: var(--fill-hover); }
+    .timer-cancel-btn:active { transform: scale(0.97); }
+    .timer-cancel-btn.visible { display: block; }
+
+    /* Overlay Panels：从点它的那个图标处放大，关上时缩回去 */
+    .overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 30;
+      background: linear-gradient(180deg, var(--bg-a) 0%, var(--bg-b) 100%);
+      border-radius: inherit;
+      box-shadow: var(--ring);
+      display: none;
+      flex-direction: column;
+      padding: 18px 22px 0;
+      outline: none;
+    }
+
+    .overlay.open { display: flex; animation: panelIn 180ms var(--ease); }
+    .overlay.closing { display: flex; animation: panelOut 130ms ease-out forwards; pointer-events: none; }
+    #videoInfoOverlay { z-index: 36; }
+
+    @keyframes panelIn {
+      from { opacity: 0; transform: scale(0.94); }
+      to { opacity: 1; transform: scale(1); }
+    }
+
+    @keyframes panelOut {
+      from { opacity: 1; transform: scale(1); }
+      to { opacity: 0; transform: scale(0.95); }
+    }
+
+    .overlay-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 32px;
+      margin-bottom: 14px;
+      flex-shrink: 0;
+    }
+
+    .overlay-title { font-size: 16px; font-weight: 600; }
+
+    .title-count {
+      margin-left: 6px;
+      font-size: 14px;
+      font-weight: 400;
+      font-variant-numeric: tabular-nums;
+      color: var(--dim);
+    }
+
+    /* 滚动区左右各放宽 10px：选中的底色往外让，封面和字与标题对齐 */
+    .overlay-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scrollbar-width: thin;
+      scrollbar-color: transparent transparent;
+      transition: scrollbar-color 160ms ease;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      margin: 0 -12px;
+      padding: 2px 12px 22px;
+      -webkit-mask-image: linear-gradient(180deg, transparent 0, #000 4px, #000 calc(100% - 20px), transparent 100%);
+      mask-image: linear-gradient(180deg, transparent 0, #000 4px, #000 calc(100% - 20px), transparent 100%);
+    }
+
+    .overlay-scroll > * { flex-shrink: 0; }
+    .overlay-scroll:hover { scrollbar-color: var(--rail) transparent; }
+
+    /* Search Overlay */
+    .search-form { width: 100%; position: relative; display: flex; align-items: center; }
+
+    .search-icon {
+      position: absolute;
+      left: 12px;
+      width: 16px;
+      height: 16px;
+      color: var(--dim);
+      pointer-events: none;
+    }
+
+    .search-input {
+      width: 100%;
+      height: 38px;
+      padding: 0 42px 0 38px;
+      border-radius: var(--r-ctrl);
+      border: none;
+      background: var(--fill);
+      color: var(--ink);
+      font-size: 14px;
+    }
+
+    .search-input,
+    .custom-min-input,
+    .rename-input { transition: box-shadow 140ms ease, background 140ms ease; }
+
+    .search-input:focus,
+    .custom-min-input:focus,
+    .rename-input:focus { outline: none; box-shadow: inset 0 0 0 1.5px var(--accent); }
+
+    .search-go {
+      position: absolute;
+      right: 5px;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--dim);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .search-go:hover { background: var(--hover); color: var(--ink); }
+    .search-input:not(:placeholder-shown) ~ .search-go { color: var(--accent); }
+
+    .search-form + .section-cap { margin-top: 18px; }
+    .chip-wrap { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+
+    /* Onboarding Screen */
+    .onboarding {
+      justify-content: space-between;
+      padding: 44px 22px 30px;
+      text-align: center;
+    }
+
+    .onboard-hero { display: flex; flex-direction: column; align-items: center; }
+
+    .brand-emblem {
+      width: 64px;
+      height: 64px;
+      border-radius: 16px;
+      background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 30%, transparent), color-mix(in srgb, var(--accent) 14%, transparent));
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+      color: var(--accent);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 18px;
+    }
+
+    .brand-emblem svg { width: 32px; height: 32px; stroke-width: 1.6; }
+    .display-title { font-size: 22px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; }
+    .sub-copy { margin-top: 8px; font-size: 14px; line-height: 1.6; color: var(--dim); max-width: 280px; text-wrap: balance; }
+    .source-grid { display: flex; flex-direction: column; gap: 10px; width: 100%; margin: 28px 0 18px; }
+
+    .source-card {
+      width: 100%;
+      padding: 14px 16px 14px 14px;
+      border-radius: var(--r-card);
+      border: none;
+      background: var(--fill);
+      color: var(--ink);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      transition: background 160ms ease, transform 200ms var(--ease);
+      text-align: left;
+    }
+
+    .source-card:hover { background: var(--fill-hover); }
+    .source-card:active { transform: scale(0.985); }
+    .source-card.selected { background: var(--accent-soft); --dim: color-mix(in srgb, var(--ink) 76%, transparent); }
+    .source-card-left { display: flex; align-items: center; gap: 12px; }
+
+    .source-dot {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+      color: #fff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    }
+
+    .source-dot.bili { background: #cc3b70; }
+    .source-dot.yt { background: #d3322b; }
+    .source-name { font-size: 14px; font-weight: 600; }
+    .source-desc { font-size: 12px; color: var(--dim); margin-top: 1px; }
+
+    .check-circle,
+    .fav-check {
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1.5px var(--faint);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      color: var(--on-accent);
+      transition: background 140ms ease, box-shadow 140ms ease;
+    }
+
+    .source-card.selected .check-circle,
+    .fav-item.selected .fav-check { background: var(--accent); box-shadow: inset 0 0 0 1.5px var(--accent); }
+
+    .check-circle svg,
+    .fav-check svg {
+      width: 12px;
+      height: 12px;
+      opacity: 0;
+      transform: scale(0.5);
+      transition: opacity 120ms ease, transform 220ms var(--ease);
+    }
+
+    .source-card.selected .check-circle svg,
+    .fav-item.selected .fav-check svg { opacity: 1; transform: scale(1); }
+
+    .pill-primary {
+      height: 38px;
+      padding: 0 32px;
+      border-radius: 9999px;
+      border: none;
+      background: var(--accent);
+      color: var(--on-accent);
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: filter 120ms ease, transform 160ms var(--ease), opacity 160ms ease;
+    }
+
+    .pill-primary:hover:not(:disabled) { filter: brightness(1.06); }
+    .pill-primary:active:not(:disabled) { transform: scale(0.97); }
+    .pill-primary:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* Favorites List Sheet */
+    .fav-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      flex-shrink: 0;
+    }
+
+    .fav-toolbar-left,
+    .fav-toolbar-right { display: flex; align-items: center; gap: 8px; }
+
+    /* 所有带底的按钮一个样：没有描边，只有一层淡淡的填色 */
+    .tool-btn,
+    .tool-icon-btn,
+    .ghost-btn,
+    .timer-chip,
+    .timer-chip-sm {
+      height: 36px;
+      padding: 0 14px;
+      border: none;
+      border-radius: var(--r-item);
+      background: var(--fill);
+      color: var(--ink);
+      font-size: 14px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease, filter 120ms ease, opacity 160ms ease, transform 160ms var(--ease);
+    }
+
+    .tool-btn:hover,
+    .tool-icon-btn:hover,
+    .ghost-btn:hover,
+    .timer-chip:hover,
+    .timer-chip-sm:hover { background: var(--fill-hover); }
+
+    .tool-btn:active,
+    .tool-icon-btn:active,
+    .ghost-btn:active,
+    .timer-chip:active,
+    .timer-chip-sm:active { transform: scale(0.97); }
+
+    .tool-btn.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+    .tool-btn.primary:hover { filter: brightness(1.06); }
+    .tool-btn:disabled,
+    .tool-icon-btn:disabled { opacity: 0.4; pointer-events: none; }
+    .tool-btn svg { width: 16px; height: 16px; }
+    .tool-btn.primary { padding-left: 11px; }
+    #btnApplyCustomMin { padding-left: 14px; }
+
+    .tool-icon-btn { position: relative; width: 36px; padding: 0; color: var(--dim); }
+    .tool-icon-btn:hover { color: var(--ink); }
+    .tool-icon-btn.active { background: var(--accent-soft); color: var(--accent); }
+    .tool-icon-btn.danger,
+    .tool-icon-btn.danger:hover { color: var(--danger); }
+    .tool-icon-btn svg { width: 16px; height: 16px; }
+    .tool-icon-btn.hidden,
+    .tool-btn.hidden { display: none; }
+
+    .timer-chip.active { background: var(--accent-soft); }
+    .timer-chip-sm { padding: 0; }
+
+    .mini-badge {
+      position: absolute;
+      top: -4px;
+      right: -4px;
+      min-width: 16px;
+      height: 16px;
+      padding: 0 4px;
+      border-radius: 9999px;
+      background: var(--danger-solid);
+      box-shadow: 0 0 0 2px var(--bg-a);
+      color: #ffffff;
+      font-size: 10px;
+      font-weight: 600;
+      line-height: 1;
+      font-variant-numeric: tabular-nums;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      pointer-events: none;
+    }
+
+    .mini-badge:empty { display: none; }
+
+    #favListContainer { gap: 8px; }
+    .fav-group { display: flex; flex-direction: column; margin: 0 -10px; }
+
+    .fav-group-hdr {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      height: 32px;
+      padding: 0 6px 0 10px;
+      border-radius: var(--r-item);
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+
+    .fav-group-hdr:hover { background: var(--hover); }
+    .fav-group-hdr:focus-visible,
+    .fav-item:focus-visible { outline-offset: -2px; }
+    .fav-group-title-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+    .fav-chevron { width: 14px; height: 14px; color: var(--dim); flex-shrink: 0; transition: transform 220ms var(--ease); }
+    .fav-group.collapsed .fav-chevron { transform: rotate(-90deg); }
+
+    .fav-fold {
+      display: grid;
+      grid-template-rows: 1fr;
+      transition: grid-template-rows 220ms var(--ease), opacity 160ms ease, visibility 0s;
+    }
+
+    .fav-group.collapsed .fav-fold {
+      grid-template-rows: 0fr;
+      opacity: 0;
+      visibility: hidden;
+      transition: grid-template-rows 220ms var(--ease), opacity 120ms ease, visibility 0s linear 220ms;
+    }
+
+    .fav-group-name {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--dim);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .fav-group-count { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--dim); flex-shrink: 0; }
+    .fav-group-actions { display: flex; align-items: center; gap: 2px; }
+
+    .mini-icon-btn,
+    .fav-row-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      border: none;
+      background: transparent;
+      color: var(--dim);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background 120ms ease, color 120ms ease;
+    }
+
+    .mini-icon-btn:hover,
+    .fav-row-btn:hover { background: var(--hover); color: var(--ink); }
+    .mini-icon-btn svg { width: 14px; height: 14px; }
+    .fav-row-btn svg { width: 16px; height: 16px; }
+    .fav-row-btn.fav-del:hover { color: var(--danger); }
+
+    .rename-input {
+      height: 24px;
+      width: 160px;
+      padding: 0 8px;
+      margin-left: -2px;
+      border-radius: 7px;
+      border: none;
+      background: var(--fill);
+      color: var(--ink);
+      font-size: 12px;
+    }
+
+    .fav-list { display: flex; flex-direction: column; gap: 2px; min-height: 0; overflow: hidden; }
+
+    .sliding .fav-list { overflow: visible; }
+
+    .fav-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+      height: 52px;
+      padding: 0 10px;
+      border-radius: var(--r-item);
+      cursor: pointer;
+      transition: background 120ms ease;
+    }
+
+    .fav-item:hover { background: var(--hover); }
+    .fav-item.playing { background: var(--accent-soft); --dim: color-mix(in srgb, var(--ink) 76%, transparent); }
+
+    .fav-thumb {
+      width: 64px;
+      height: 36px;
+      border-radius: 6px;
+      flex-shrink: 0;
+      overflow: hidden;
+    }
+
+    .fav-info { flex: 1; min-width: 0; }
+    .fav-name { font-size: 14px; font-weight: 500; line-height: 20px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .fav-sub { font-size: 12px; line-height: 17px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    /* 平时不占位置，歌名能多显示几个字 */
+    .fav-row-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+      margin-right: -4px;
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    .fav-item:hover .fav-row-actions,
+    .fav-item:has(:focus-visible) .fav-row-actions,
+    .fav-item:focus-visible .fav-row-actions { position: static; opacity: 1; pointer-events: auto; }
+
+    .empty-box {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      color: var(--dim);
+      font-size: 12px;
+      text-align: center;
+      padding: 0 16px 56px;
+    }
+
+    .empty-title { font-size: 14px; font-weight: 600; color: var(--ink); }
+
+    /* Settings & Info Cards */
+    .settings-scroll { gap: 16px; }
+    .setting-group { display: flex; flex-direction: column; gap: 6px; }
+
+    .setting-card,
+    .arch-card,
+    .desc-card {
+      width: 100%;
+      background: var(--card);
+      border-radius: var(--r-card);
+      padding: 2px 14px;
+    }
+
+    .setting-row,
+    .arch-row {
+      min-height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .setting-row:last-child,
+    .arch-row:last-child { border-bottom: none; }
+
+    .setting-label {
+      font-size: 14px;
+      color: var(--ink);
+      display: inline-flex;
+      align-items: center;
+      line-height: 1.4;
+      flex-shrink: 0;
+      border-radius: 4px;
+    }
+
+    .setting-label[data-tip] {
+      cursor: help;
+      text-decoration: underline dotted transparent;
+      text-underline-offset: 4px;
+      transition: text-decoration-color 120ms ease;
+    }
+
+    .setting-label[data-tip]:hover { text-decoration-color: var(--faint); }
+    .setting-desc { font-size: 12px; color: var(--dim); }
+    .section-cap { font-size: 12px; font-weight: 500; color: var(--dim); }
+
+    /* 选中的底会滑过去，而不是跳过去 */
+    .seg-group {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: 1fr 1fr;
+      padding: 3px;
+      border-radius: var(--r-item);
+      background: var(--fill);
+    }
+
+    .seg-group::before {
+      content: "";
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      left: 3px;
+      width: calc(50% - 3px);
+      border-radius: 7px;
+      background: var(--accent-soft);
+      transition: transform 240ms var(--ease);
+    }
+
+    .seg-group:has(> .seg-btn:last-child.active)::before { transform: translateX(100%); }
+
+    .seg-btn {
+      position: relative;
+      height: 26px;
+      padding: 0 11px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--dim);
+      font-size: 12px;
+      font-weight: 500;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: color 160ms ease;
+    }
+
+    .seg-btn:hover,
+    .seg-btn.active { color: var(--ink); }
+
+    .setting-row .ghost-btn { height: 32px; padding: 0 12px; font-size: 12px; font-weight: 500; margin-right: -2px; }
+    .info-foot { display: flex; justify-content: center; }
+
+    /* Floating Hover Tooltip for Setting Labels */
+    .hover-tip {
+      position: absolute;
+      max-width: 300px;
+      padding: 7px 11px;
+      border-radius: var(--r-item);
+      background: var(--card-solid);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px var(--border), 0 6px 20px rgba(0, 0, 0, 0.31);
+      font-size: 12px;
+      line-height: 1.5;
+      pointer-events: none;
+      opacity: 0;
+      visibility: hidden;
+      transition: opacity 100ms ease, visibility 0s linear 100ms;
+      z-index: 70;
+    }
+
+    html[data-theme="light"] .hover-tip { box-shadow: inset 0 0 0 1px var(--border), 0 6px 20px rgba(28, 49, 76, 0.2); }
+    .hover-tip.visible { opacity: 1; visibility: visible; transition: opacity 100ms ease; }
+
+    .switch {
+      position: relative;
+      width: 40px;
+      height: 24px;
+      border-radius: 9999px;
+      border: none;
+      background: color-mix(in srgb, var(--ink) 22%, transparent);
+      cursor: pointer;
+      transition: background 180ms ease;
+      flex-shrink: 0;
+    }
+
+    .switch.on { background: var(--accent); }
+
+    .switch::after {
+      content: "";
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: 18px;
+      height: 18px;
+      border-radius: 9px;
+      background: #ffffff;
+      box-shadow: var(--knob-shadow);
+      transition: left 240ms var(--ease), width 240ms var(--ease), background 180ms ease;
+    }
+
+    .switch:active::after { width: 21px; }
+    .switch.on::after { left: 19px; background: var(--on-accent); }
+    .switch.on:active::after { left: 16px; }
+
+    .about-box { display: flex; flex-direction: column; align-items: center; text-align: center; padding-top: 10px; }
+    .about-box .arch-card { text-align: left; margin-top: 24px; }
+    .about-box .brand-emblem { margin-bottom: 14px; }
+    .about-box .sub-copy { margin-top: 4px; }
+
+    .arch-row { min-height: 38px; padding: 8px 0; font-size: 14px; }
+    .arch-row > span:first-child { flex-shrink: 0; white-space: nowrap; }
+    .arch-val { color: var(--dim); font-size: 12px; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+    .url-link { color: var(--accent); text-decoration: none; border-radius: 4px; user-select: text; }
+    .url-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+    .desc-card {
+      padding: 12px 14px;
+      font-size: 14px;
+      line-height: 1.65;
+      color: var(--dim);
+      white-space: pre-line;
+      user-select: text;
+    }
+
+    .overlay-scroll > .section-cap { margin: 4px 0 -6px; }
+
+    /* Floating Toast：主界面从上面滑下来，不挡播放键；面板里在下面 */
+    .toast {
+      position: absolute;
+      left: 50%;
+      top: 34px;
+      max-width: calc(100% - 64px);
+      transform: translate(-50%, -12px);
+      background: var(--card-solid);
+      color: var(--ink);
+      box-shadow: inset 0 0 0 1px var(--border), var(--menu-shadow);
+      padding: 8px 14px;
+      border-radius: 9999px;
+      font-size: 12px;
+      line-height: 16px;
+      opacity: 0;
+      visibility: hidden;
+      pointer-events: none;
+      z-index: 60;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      transition: opacity 160ms ease, transform 160ms ease, visibility 0s linear 160ms;
+    }
+
+    .toast.in-panel { top: auto; bottom: 22px; transform: translate(-50%, 12px); }
+
+    .toast.show {
+      opacity: 1;
+      visibility: visible;
+      transform: translate(-50%, 0);
+      transition: opacity 140ms ease, transform 320ms var(--ease), visibility 0s;
+    }
+
+    /* 圆角曲线和 niri 一致（平滑 0.45，指数约 3.07）。浏览器不认识时就是普通圆角 */
+    @supports (corner-shape: superellipse(1.618)) {
+      :root {
+        --r-win: calc(16px * 1.45);
+        --r-card: calc(14px * 1.45);
+        --r-ctrl: calc(12px * 1.45);
+        --r-item: calc(10px * 1.45);
+      }
+
+      .app-window, .overlay, .cover-wrap, .cover-wrap::after,
+      .vol-popover, .dropdown-menu, .menu-item, .timer-input-card, .custom-min-input,
+      .search-input, .source-card, .tool-btn, .tool-icon-btn, .ghost-btn, .timer-chip,
+      .timer-chip-sm, .fav-group-hdr, .fav-item, .setting-card, .arch-card, .desc-card,
+      .seg-group, .hover-tip { corner-shape: superellipse(1.618); }
+
+      .brand-emblem, .source-dot { corner-shape: superellipse(1.618); }
+      .brand-emblem { border-radius: calc(16px * 1.45); }
+      .source-dot { border-radius: calc(10px * 1.45); }
+    }
+
+    /* 系统设了减弱动画时，没有过程 */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+        transition-delay: 0s !important;
+      }
+      .vinyl-disc { animation: none !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="proto-bar">
+    <span>YBFM 原型 · 动态封面比例 + 分区布局</span>
+    <div class="proto-pills">
+      <button type="button" class="proto-btn" id="btnToggleTheme">浅色 / 深色</button>
+      <button type="button" class="proto-btn" id="btnReplayOnboard">首次引导</button>
+    </div>
+  </div>
+
+  <main class="app-window" aria-label="YBFM 极简音乐播放器">
+    <!-- Compact Top Drag Margin -->
+    <div class="drag-strip" title="按住此处可移动窗口">
+      <button type="button" class="timer-pill" id="timerPill" title="点击修改定时暂停">
+        <span id="timerText">15:00</span>
+      </button>
+    </div>
+
+    <!-- Main Centered MP3 Layout -->
+    <section class="player-body">
+      <!-- Dynamic-Ratio Video Cover OR Minimalist Vinyl Disc -->
+      <div class="cover-stage">
+        <div class="cover-wrap ratio-16-9 is-playing" id="coverWrap">
+          <svg class="cover-art" id="coverSvg" viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice" aria-label="视频封面"></svg>
+          <span class="source-tag bili" id="sourceTag">Bilibili</span>
+        </div>
+
+        <div class="vinyl-stage is-playing" id="vinylStage" aria-label="黑胶唱片模式">
+          <svg class="vinyl-disc" viewBox="0 0 200 200">
+            <defs>
+              <radialGradient id="vinylGrad" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#1d2026" />
+                <stop offset="96%" stop-color="#121418" />
+                <stop offset="100%" stop-color="#2b2f37" />
+              </radialGradient>
+              <!-- 重复的渐变就是一圈圈唱纹 -->
+              <radialGradient id="vinylGroove" gradientUnits="userSpaceOnUse" cx="100" cy="100" r="2.2" spreadMethod="repeat">
+                <stop offset="0%" stop-color="rgba(255,255,255,0.055)" />
+                <stop offset="50%" stop-color="rgba(0,0,0,0.20)" />
+                <stop offset="100%" stop-color="rgba(255,255,255,0.055)" />
+              </radialGradient>
+              <linearGradient id="vinylLabelFill" x1="0.1" y1="0" x2="0.9" y2="1">
+                <stop offset="0%" stop-color="var(--label-a)" />
+                <stop offset="55%" stop-color="var(--label-b)" />
+                <stop offset="100%" stop-color="var(--label-c)" />
+              </linearGradient>
+            </defs>
+            <circle cx="100" cy="100" r="100" fill="url(#vinylGrad)" />
+            <circle cx="100" cy="100" r="95" fill="url(#vinylGroove)" />
+            <g fill="none" stroke="#14161a" stroke-width="2">
+              <circle cx="100" cy="100" r="80" />
+              <circle cx="100" cy="100" r="62" />
+            </g>
+            <circle cx="100" cy="100" r="44" fill="#14161a" />
+            <!-- 盘心贴纸只取当前歌曲的颜色，不放封面 -->
+            <circle cx="100" cy="100" r="37" fill="url(#vinylLabelFill)" />
+            <circle cx="100" cy="100" r="36.5" fill="none" stroke="rgba(255,255,255,0.16)" />
+            <circle cx="100" cy="100" r="12" fill="none" stroke="rgba(0,0,0,0.16)" />
+            <circle cx="100" cy="100" r="3.2" fill="#0e1013" stroke="rgba(255,255,255,0.3)" stroke-width="0.8" />
+          </svg>
+          <svg class="vinyl-arm" viewBox="0 0 40 124">
+            <defs>
+              <linearGradient id="armMetal" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stop-color="#8b929b" />
+                <stop offset="42%" stop-color="#f3f5f7" />
+                <stop offset="100%" stop-color="#7c838c" />
+              </linearGradient>
+              <linearGradient id="armBase" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#e9ecef" />
+                <stop offset="100%" stop-color="#8a9199" />
+              </linearGradient>
+            </defs>
+            <!-- 影子画在图里，不用滤镜，转起来省一点 -->
+            <g fill="#000" fill-opacity="0.20">
+              <circle cx="21" cy="23" r="12.5" />
+              <rect x="20" y="16" width="4" height="84" rx="2" />
+              <rect x="18" y="97" width="9" height="19" rx="3" transform="rotate(14 20 96)" />
+            </g>
+            <circle cx="20" cy="20" r="12" fill="url(#armBase)" />
+            <circle cx="20" cy="20" r="11.5" fill="none" stroke="rgba(0,0,0,0.18)" />
+            <rect x="16" y="3" width="8" height="10" rx="2.5" fill="url(#armMetal)" />
+            <rect x="18.4" y="12" width="3.2" height="86" rx="1.6" fill="url(#armMetal)" />
+            <circle cx="20" cy="20" r="5" fill="#3a4048" />
+            <circle cx="20" cy="20" r="1.8" fill="#aeb5bd" />
+            <g transform="rotate(14 20 96)">
+              <rect x="16" y="94" width="8" height="18" rx="2" fill="#2b3037" stroke="rgba(255,255,255,0.28)" stroke-width="0.8" />
+              <rect x="17.8" y="109" width="4.4" height="4" rx="1" fill="var(--accent)" />
+            </g>
+          </svg>
+        </div>
+      </div>
+
+      <!-- Track Meta -->
+      <div class="track-meta">
+        <div class="track-title" id="trackTitle">夜に駆ける</div>
+        <div class="track-artist" id="trackArtist">YOASOBI</div>
+      </div>
+
+      <!-- Audio Visualizer -->
+      <div class="viz-box">
+        <canvas id="vizCanvas" width="356" height="48" aria-label="音频可视化"></canvas>
+      </div>
+
+      <!-- Zone 1: Action Row (进度条上方：收藏 · 视频信息 · 搜索) -->
+      <div class="action-row" aria-label="功能操作区">
+        <button type="button" class="action-btn" id="btnHeart" aria-label="收藏当前歌曲" title="收藏">
+          <svg id="heartIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78Z"></path>
+          </svg>
+        </button>
+
+        <button type="button" class="action-btn" id="btnVideoInfo" aria-label="查看视频信息" title="查看视频信息">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <line x1="12" y1="16" x2="12" y2="12"></line>
+            <circle cx="12" cy="8" r="0.6" fill="currentColor"></circle>
+          </svg>
+        </button>
+
+        <button type="button" class="action-btn" id="btnOpenSearch" aria-label="搜索开启随机 FM" title="搜索 FM">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
+          </svg>
+        </button>
+
+        <div class="menu-anchor">
+          <button type="button" class="action-btn" id="btnMenu" aria-label="打开菜单" aria-haspopup="true" aria-expanded="false" title="更多菜单">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <circle cx="12" cy="5.5" r="1.8"></circle>
+              <circle cx="12" cy="12" r="1.8"></circle>
+              <circle cx="12" cy="18.5" r="1.8"></circle>
+            </svg>
+          </button>
+          <div class="dropdown-menu" id="dropdownMenu" role="menu">
+            <button type="button" class="menu-item" id="menuTimer" role="menuitem">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="13" r="8"></circle>
+                <polyline points="12 9 12 13 15 15"></polyline>
+                <line x1="9" y1="2" x2="15" y2="2"></line>
+              </svg>
+              <span>定时</span>
+              <span class="menu-countdown" id="menuTimerCountdown"></span>
+            </button>
+            <button type="button" class="menu-item" id="menuSettings" role="menuitem">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path>
+              </svg>
+              <span>设置</span>
+            </button>
+            <button type="button" class="menu-item" id="menuAbout" role="menuitem">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="9"></circle>
+                <line x1="12" y1="16" x2="12" y2="12"></line>
+                <circle cx="12" cy="8" r="0.6" fill="currentColor"></circle>
+              </svg>
+              <span>关于</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Progress Bar -->
+      <div class="progress-area">
+        <span class="time-txt" id="timeCur">00:00</span>
+        <div class="progress-track" id="progressTrack" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div class="progress-rail">
+            <div class="progress-fill" id="progressFill"></div>
+          </div>
+          <div class="progress-thumb" id="progressThumb"></div>
+        </div>
+        <span class="time-txt right" id="timeDur">04:21</span>
+      </div>
+
+      <!-- Zone 2: Bottom Bar (左下收藏列表 · 中间播放控制 · 右下音量) -->
+      <div class="transport-row" aria-label="播放控制区">
+        <button type="button" class="action-btn" id="btnOpenFavs" aria-label="打开收藏列表" title="收藏列表">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="8" y1="6" x2="21" y2="6"></line>
+            <line x1="8" y1="12" x2="21" y2="12"></line>
+            <line x1="8" y1="18" x2="21" y2="18"></line>
+            <circle cx="4" cy="6" r="1"></circle>
+            <circle cx="4" cy="12" r="1"></circle>
+            <circle cx="4" cy="18" r="1"></circle>
+          </svg>
+          <span class="count-dot" id="favCountBadge"></span>
+        </button>
+
+        <div class="transport-core">
+          <button type="button" class="skip-btn" id="btnPrev" aria-label="上一首" title="上一首">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <rect x="4.5" y="5" width="2.4" height="14" rx="1"></rect>
+              <path d="M18.5 5.8a1 1 0 0 0-1.55-.83l-8.6 6.2a1 1 0 0 0 0 1.66l8.6 6.2a1 1 0 0 0 1.55-.83V5.8Z"></path>
+            </svg>
+          </button>
+
+          <button type="button" class="play-btn" id="btnPlayPause" aria-label="播放或暂停">
+            <svg id="playPauseIcon" viewBox="0 0 24 24" fill="currentColor"></svg>
+          </button>
+
+          <button type="button" class="skip-btn" id="btnNext" aria-label="下一首" title="下一首">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <path d="M5.5 5.8a1 1 0 0 1 1.55-.83l8.6 6.2a1 1 0 0 1 0 1.66l-8.6 6.2a1 1 0 0 1-1.55-.83V5.8Z"></path>
+              <rect x="17.1" y="5" width="2.4" height="14" rx="1"></rect>
+            </svg>
+          </button>
+        </div>
+
+        <div class="vol-anchor" id="volAnchor">
+          <button type="button" class="action-btn" id="btnMute" aria-label="音量与静音" title="悬浮调节音量 · 点击静音">
+            <svg id="volIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></svg>
+          </button>
+          <div class="vol-popover" aria-label="竖向音量条">
+            <span class="vol-val" id="volVal">75</span>
+            <div class="vol-track" id="volTrack" role="slider" tabindex="0" aria-label="音量" aria-orientation="vertical" aria-valuemin="0" aria-valuemax="100" aria-valuenow="75">
+              <div class="vol-rail">
+                <div class="vol-fill" id="volFill"></div>
+              </div>
+              <div class="vol-thumb" id="volThumb"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
+    <div class="menu-backdrop" id="menuBackdrop"></div>
+
+    <!-- 1. First-Run Onboarding Overlay -->
+    <div class="overlay onboarding" id="onboardingOverlay" role="dialog" tabindex="-1" aria-label="首次使用引导">
+      <div class="onboard-hero">
+        <div class="brand-emblem">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"></circle>
+            <circle cx="12" cy="12" r="2.6"></circle>
+            <path d="M12 3a9 9 0 0 1 6.4 2.6"></path>
+          </svg>
+        </div>
+        <h1 class="display-title">选择你的音乐来源</h1>
+        <p class="sub-copy">支持多选。选好后输入关键词，即可直接开启随机 FM 播放。</p>
+
+        <div class="source-grid">
+          <button type="button" class="source-card selected" id="onboardBili" data-source="bilibili">
+            <div class="source-card-left">
+              <div class="source-dot bili">BILI</div>
+              <div>
+                <div class="source-name">Bilibili</div>
+                <div class="source-desc">DASH 音频直连，华语 / ACG / 翻唱</div>
+              </div>
+            </div>
+            <div class="check-circle">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </div>
+          </button>
+
+          <button type="button" class="source-card selected" id="onboardYt" data-source="youtube">
+            <div class="source-card-left">
+              <div class="source-dot yt">YT</div>
+              <div>
+                <div class="source-name">YouTube</div>
+                <div class="source-desc">全球曲库，Opus 原声流媒体</div>
+              </div>
+            </div>
+            <div class="check-circle">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </div>
+          </button>
+        </div>
+      </div>
+
+      <div>
+        <button type="button" class="pill-primary" id="btnStartApp">开始听歌</button>
+      </div>
+    </div>
+
+    <!-- 2. Search FM Overlay -->
+    <div class="overlay" id="searchOverlay" role="dialog" tabindex="-1" aria-label="搜索开启随机 FM">
+      <div class="overlay-header">
+        <span class="overlay-title">搜索随机 FM</span>
+        <button type="button" class="icon-btn" id="btnCloseSearch" aria-label="关闭搜索">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <form class="search-form" id="searchForm">
+        <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="11" cy="11" r="7"></circle>
+          <line x1="20" y1="20" x2="16.2" y2="16.2"></line>
+        </svg>
+        <input
+          type="text"
+          class="search-input"
+          id="searchInput"
+          placeholder="输入歌名、歌手或氛围，回车即刻随机播"
+          autocomplete="off"
+        />
+        <button type="submit" class="search-go" aria-label="开始随机 FM">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+      </form>
+
+      <div class="section-cap">快速频道</div>
+      <div class="chip-wrap" id="quickTags">
+        <button type="button" class="timer-chip" data-q="日语">日语</button>
+        <button type="button" class="timer-chip" data-q="lofi">Lo-Fi 专注</button>
+        <button type="button" class="timer-chip" data-q="周杰伦">华语经典</button>
+        <button type="button" class="timer-chip" data-q="古风">古风器乐</button>
+        <button type="button" class="timer-chip" data-q="电子">夜间电子</button>
+        <button type="button" class="timer-chip" data-q="钢琴">安静钢琴</button>
+      </div>
+    </div>
+
+    <!-- 3. Video Info Overlay -->
+    <div class="overlay" id="videoInfoOverlay" role="dialog" tabindex="-1" aria-label="视频信息">
+      <div class="overlay-header">
+        <span class="overlay-title">视频信息</span>
+        <button type="button" class="icon-btn" id="btnCloseVideoInfo" aria-label="关闭视频信息">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="overlay-scroll">
+        <div class="cover-stage">
+          <div class="cover-wrap ratio-16-9" id="infoCoverWrap">
+            <svg class="cover-art" id="infoCoverSvg" viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice"></svg>
+          </div>
+        </div>
+
+        <div class="arch-card" id="videoInfoCard"></div>
+
+        <div class="section-cap">视频简介</div>
+        <div class="desc-card" id="videoDescBox"></div>
+
+        <div class="info-foot">
+          <button type="button" class="ghost-btn" id="btnCopyUrl">复制原视频链接</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4. Favorites List Overlay -->
+    <div class="overlay" id="favsOverlay" role="dialog" tabindex="-1" aria-label="收藏列表">
+      <div class="overlay-header">
+        <span class="overlay-title" id="favsHeaderTitle">收藏列表</span>
+        <button type="button" class="icon-btn" id="btnCloseFavs" aria-label="关闭收藏列表">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="fav-toolbar">
+        <div class="fav-toolbar-left">
+          <button type="button" class="tool-icon-btn hidden" id="btnSelectAll" aria-label="全选" title="全选">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="4"></rect>
+              <polyline points="8.5 12.5 11 15 16 9.5"></polyline>
+            </svg>
+          </button>
+          <button type="button" class="tool-btn primary" id="btnPlayAllFavs">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.5a1 1 0 0 1 1.54-.84l10 6.5a1 1 0 0 1 0 1.68l-10 6.5A1 1 0 0 1 7 18.5v-13Z"></path></svg>
+            <span>播放全部</span>
+          </button>
+          <button type="button" class="tool-btn" id="btnToggleFavMode" title="点击切换循环 / 顺序">
+            <svg id="favModeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"></svg>
+            <span id="favModeText">列表循环</span>
+          </button>
+        </div>
+        <div class="fav-toolbar-right">
+          <button type="button" class="tool-icon-btn danger hidden" id="btnBatchDelete" aria-label="删除选中项" title="删除选中项" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="3 6 5 6 21 6"></polyline>
+              <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
+              <path d="M10 11v6"></path>
+              <path d="M14 11v6"></path>
+              <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
+            </svg>
+            <span class="mini-badge" id="batchDelCount"></span>
+          </button>
+          <button type="button" class="tool-icon-btn" id="btnMultiSelect" aria-label="多选" title="多选">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="9 11 12 14 22 4"></polyline>
+              <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="overlay-scroll" id="favListContainer"></div>
+    </div>
+
+    <!-- 5. Settings Overlay -->
+    <div class="overlay" id="settingsOverlay" role="dialog" tabindex="-1" aria-label="设置">
+      <div class="overlay-header">
+        <span class="overlay-title">设置</span>
+        <button type="button" class="icon-btn" id="btnCloseSettings" aria-label="关闭设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="overlay-scroll settings-scroll">
+        <div class="setting-group">
+          <div class="section-cap">音源</div>
+          <div class="setting-card">
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="启用 Bilibili 音源，用于关键词搜索与随机电台播放（至少保留一项音源）。">Bilibili</span>
+              <button type="button" class="switch on" id="swBili" role="switch" aria-checked="true" aria-label="启用 Bilibili"></button>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="启用 YouTube 音源，用于关键词搜索与随机电台播放（至少保留一项音源）。">YouTube</span>
+              <button type="button" class="switch on" id="swYt" role="switch" aria-checked="true" aria-label="启用 YouTube"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="section-cap">播放</div>
+          <div class="setting-card">
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="控制当前曲目播放完毕后的默认行为。">曲目结束动作</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btnEndLoop">自动续播</button>
+                <button type="button" class="seg-btn" id="btnEndPause">播完暂停</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="播放收藏内容时的默认队列循环方式。">收藏播放模式</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btnSetFavLoop">列表循环</button>
+                <button type="button" class="seg-btn" id="btnSetFavSeq">顺序播放</button>
+              </div>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="点击收藏列表中的曲目时，决定仅播放当前分组还是全部收藏。">收藏列表点击后播放</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btnScopeGroup">当前分组</button>
+                <button type="button" class="seg-btn" id="btnScopeAll">全部收藏</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="section-cap">外观</div>
+          <div class="setting-card">
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="关闭后主界面将隐藏视频封面，切换为黑胶唱片播放样式。">显示视频封面</span>
+              <button type="button" class="switch on" id="swShowCover" role="switch" aria-checked="true" aria-label="显示视频封面"></button>
+            </div>
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="切换深色或浅色界面配色方案。">界面主题</span>
+              <div class="seg-group">
+                <button type="button" class="seg-btn active" id="btnThemeDark">深色</button>
+                <button type="button" class="seg-btn" id="btnThemeLight">浅色</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="section-cap">通用</div>
+          <div class="setting-card">
+            <div class="setting-row">
+              <span class="setting-label" tabindex="0" data-tip="重新打开首次启动时的音源选择引导页。">初始引导</span>
+              <button type="button" class="ghost-btn" id="btnOpenOnboardFromSet">重新打开</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5.5 Timer Overlay -->
+    <div class="overlay" id="timerOverlay" role="dialog" tabindex="-1" aria-label="定时停止">
+      <div class="overlay-header">
+        <span class="overlay-title">定时</span>
+        <button type="button" class="icon-btn" id="btnCloseTimer" aria-label="关闭定时">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="timer-body">
+        <div class="timer-ring-box" id="timerRingBox" aria-live="polite">
+          <svg class="timer-ring-svg" viewBox="0 0 196 196">
+            <circle class="timer-ring-bg" cx="98" cy="98" r="94"></circle>
+            <circle class="timer-ring-fg" id="timerRingFg" cx="98" cy="98" r="94"></circle>
+          </svg>
+          <div class="timer-ring-center">
+            <span class="timer-ring-time" id="timerRingTime">00:00</span>
+            <span class="timer-ring-sub">后自动停止</span>
+          </div>
+        </div>
+
+        <div class="timer-input-card" id="timerInputCard">
+          <form class="timer-form-row" id="timerForm">
+            <input type="number" class="custom-min-input" id="customMinInput" min="1" max="360" placeholder="输入定时分钟数 (1–360)" aria-label="定时分钟数" />
+            <span class="setting-desc">分钟</span>
+            <button type="submit" class="tool-btn primary" id="btnApplyCustomMin">开始定时</button>
+          </form>
+
+          <div class="timer-presets-row" id="timerPresets">
+            <button type="button" class="timer-chip-sm" data-min="15">15 分钟</button>
+            <button type="button" class="timer-chip-sm" data-min="30">30 分钟</button>
+            <button type="button" class="timer-chip-sm" data-min="60">60 分钟</button>
+          </div>
+        </div>
+
+        <button type="button" class="timer-cancel-btn" id="btnCancelTimer">取消定时</button>
+      </div>
+    </div>
+
+    <!-- 6. About Overlay -->
+    <div class="overlay" id="aboutOverlay" role="dialog" tabindex="-1" aria-label="关于 YBFM">
+      <div class="overlay-header">
+        <span class="overlay-title">关于</span>
+        <button type="button" class="icon-btn" id="btnCloseAbout" aria-label="关闭关于">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="overlay-scroll">
+        <div class="about-box">
+          <div class="brand-emblem">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"></circle>
+              <circle cx="12" cy="12" r="2.6"></circle>
+              <path d="M12 3a9 9 0 0 1 6.4 2.6"></path>
+            </svg>
+          </div>
+          <div class="display-title">YBFM</div>
+          <div class="sub-copy">面向 AI Agent 与桌面日常的极简随机 FM 音乐播放器</div>
+
+          <div class="arch-card">
+            <div class="arch-row">
+              <span>界面层</span>
+              <span class="arch-val">CPUI / NSH 原生 Wayland</span>
+            </div>
+            <div class="arch-row">
+              <span>后台常驻</span>
+              <span class="arch-val">ybfm daemon (Unix IPC)</span>
+            </div>
+            <div class="arch-row">
+              <span>CLI 与内置 Skill</span>
+              <span class="arch-val">ybfm guide / fm / fav / timer</span>
+            </div>
+            <div class="arch-row">
+              <span>音源流媒体</span>
+              <span class="arch-val">Bilibili DASH + YouTube Opus</span>
+            </div>
+            <div class="arch-row">
+              <span>收藏缓存目录</span>
+              <span class="arch-val">~/.cache/ybfm/favorites</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="hover-tip" id="hoverTip" role="tooltip"></div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      const CATALOG = [
+        { id: "b1", vid: "BV1vK4y1H7zP", url: "https://www.bilibili.com/video/BV1vK4y1H7zP", quality: "DASH AAC · 319 kbps", ratio: "16:9", title: "夜に駆ける (Official MV)", artist: "YOASOBI", source: "bilibili", dur: 261, desc: "YOASOBI 第一张单曲《向夜晚奔去》官方 MV。改编自星野舞夜小说《桑纳托斯的诱惑》，作曲/编曲：Ayase，主唱：ikura。", tags: ["yoasobi", "jpop", "日语", "燃", "夜"], colors: ["#1d2b64", "#c75b9b", "#f8cdda"] },
+        { id: "y1", vid: "jfKfPfyJRdk", url: "https://www.youtube.com/watch?v=jfKfPfyJRdk", quality: "WebM Opus · 160 kbps", ratio: "4:3", title: "Lofi Hip Hop · Late Night Rain", artist: "Chilled Studio", source: "youtube", dur: 218, desc: "深夜雨声与柔和电钢琴伴奏，适合写代码、阅读与专注工作时作为背景音乐循环。", tags: ["lofi", "学习", "雨", "安静", "轻音乐"], colors: ["#203048", "#4d6b88", "#98ccf9"] },
+        { id: "b2", vid: "BV1sE411N7cA", url: "https://www.bilibili.com/video/BV1sE411N7cA", quality: "DASH AAC · 319 kbps", ratio: "16:9", title: "红莲华 (THE FIRST TAKE)", artist: "LiSA", source: "bilibili", dur: 245, desc: "THE FIRST TAKE 一镜到底钢琴特别编曲版《红莲华》，由 LiSA 现场一次录制完成，无修音原声收录。", tags: ["lisa", "anime", "动漫", "燃", "日语"], colors: ["#4a1525", "#c93b5b", "#ff9fb2"] },
+        { id: "y2", vid: "DYptgVvkVLQ", url: "https://www.youtube.com/watch?v=DYptgVvkVLQ", quality: "WebM Opus · 160 kbps", ratio: "4:3", title: "晴天 (Live Acoustic)", artist: "Jay Chou", source: "youtube", dur: 269, desc: "收录自专辑《叶惠美》，现场木吉他不插电弹唱版本，前奏清亮温暖。", tags: ["周杰伦", "华语", "晴天", "吉他"], colors: ["#134e5e", "#4e9f76", "#b8e994"] },
+        { id: "b3", vid: "BV1xx411c7mD", url: "https://www.bilibili.com/video/BV1xx411c7mD", quality: "DASH FLAC · Hi-Res", ratio: "4:3", title: "千本樱 · 古筝电音改编", artist: "墨韵随步摇", source: "bilibili", dur: 204, desc: "用传统古筝演绎《千本樱》，融合现代电子鼓点与高密度轮指技法，B 站音乐区经典镇站曲目之一。", tags: ["古风", "纯音乐", "b站", "燃", "acg"], colors: ["#3a1c71", "#b84a62", "#ffaf7b"] },
+        { id: "y3", vid: "dX3k_QDnzHE", url: "https://www.youtube.com/watch?v=dX3k_QDnzHE", quality: "WebM Opus · 160 kbps", ratio: "1:1", title: "Midnight City (Topic Audio)", artist: "M83", source: "youtube", dur: 243, desc: "Provided to YouTube by Mute. From the album Hurry Up, We're Dreaming. Iconic synthwave lead & saxophone outro.", tags: ["synthwave", "电子", "夜", "驾驶"], colors: ["#0f2027", "#203a43", "#4ecdc4"] },
+        { id: "b4", vid: "BV1JW411w7s1", url: "https://www.bilibili.com/video/BV1JW411w7s1", quality: "DASH AAC · 319 kbps", ratio: "16:9", title: "Lemon", artist: "米津玄师", source: "bilibili", dur: 256, desc: "日剧《非自然死亡》主题曲，作词/作曲/演唱：米津玄师。以酸涩柠檬意象寄托思念。", tags: ["日语", "米津玄师", "jpop", "抒情"], colors: ["#3d348b", "#5c6bc0", "#f7b801"] },
+        { id: "y4", vid: "7maJOI3QMu0", url: "https://www.youtube.com/watch?v=7maJOI3QMu0", quality: "WebM Opus · 160 kbps", ratio: "1:1", title: "River Flows in You (Album)", artist: "Yiruma", source: "youtube", dur: 190, desc: "李闰珉代表钢琴独奏曲，收录于专辑《First Love》，旋律轻盈舒缓，适合夜间放松与阅读。", tags: ["钢琴", "安静", "学习", "纯音乐"], colors: ["#243447", "#4a7c96", "#a8d0e6"] }
+      ];
+
+      const state = {
+        sources: { bilibili: true, youtube: true },
+        mode: "fm",
+        fmQuery: "日语",
+        favPlayMode: "loop",
+        favClickScope: "group", // "group" | "all"
+        activeFavGroup: null,   // null = all favorites, string = group name
+        endBehavior: "loop",
+        playing: true,
+        currentId: "b1",
+        history: ["b1"],
+        position: 54,
+        volume: 75,
+        muted: false,
+        prevVolume: 75,
+        favorites: [
+          { id: "b2", group: "日语" },
+          { id: "b4", group: "日语" },
+          { id: "y1", group: "lofi" }
+        ],
+        multiSelect: false,
+        selectedFavIds: [],
+        renamingGroup: null,
+        collapsedGroups: {},
+        infoTrackId: null,
+        sleepRemainingSec: 0,
+        sleepTotalSec: 0,
+        theme: "dark",
+        showCover: true,
+        menuOpen: false
+      };
+
+      try {
+        const saved = localStorage.getItem("ybfm_proto_v1") || localStorage.getItem("ybcm_proto_v4");
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (parsed && typeof parsed === "object") {
+            if (parsed.sources) state.sources = parsed.sources;
+            if (Array.isArray(parsed.favorites)) {
+              state.favorites = parsed.favorites
+                .filter((x) => x && typeof x.id === "string")
+                .map((x) => ({ id: x.id, group: x.group || "默认收藏" }));
+            }
+            if (parsed.favPlayMode) state.favPlayMode = parsed.favPlayMode;
+            if (parsed.favClickScope) state.favClickScope = parsed.favClickScope;
+            if (parsed.endBehavior) state.endBehavior = parsed.endBehavior;
+            if (parsed.theme) state.theme = parsed.theme;
+            if (typeof parsed.volume === "number") state.volume = Math.min(100, Math.max(0, parsed.volume));
+            if (typeof parsed.muted === "boolean") state.muted = parsed.muted;
+            if (typeof parsed.showCover === "boolean") state.showCover = parsed.showCover;
+          }
+        }
+      } catch (_) {}
+
+      function persist() {
+        try {
+          localStorage.setItem("ybfm_proto_v1", JSON.stringify({
+            sources: state.sources,
+            favorites: state.favorites,
+            favPlayMode: state.favPlayMode,
+            favClickScope: state.favClickScope,
+            endBehavior: state.endBehavior,
+            theme: state.theme,
+            volume: state.volume,
+            muted: state.muted,
+            showCover: state.showCover
+          }));
+        } catch (_) {}
+      }
+
+      const $ = (id) => document.getElementById(id);
+
+      const el = {
+        timerPill: $("timerPill"),
+        timerText: $("timerText"),
+        menuTimerCountdown: $("menuTimerCountdown"),
+        timerOverlay: $("timerOverlay"),
+        timerRingBox: $("timerRingBox"),
+        timerRingFg: $("timerRingFg"),
+        timerRingTime: $("timerRingTime"),
+        timerInputCard: $("timerInputCard"),
+        timerForm: $("timerForm"),
+        btnCancelTimer: $("btnCancelTimer"),
+        btnMenu: $("btnMenu"),
+        menuBackdrop: $("menuBackdrop"),
+        dropdownMenu: $("dropdownMenu"),
+        coverWrap: $("coverWrap"),
+        vinylStage: $("vinylStage"),
+        coverSvg: $("coverSvg"),
+        sourceTag: $("sourceTag"),
+        trackTitle: $("trackTitle"),
+        trackArtist: $("trackArtist"),
+        vizCanvas: $("vizCanvas"),
+        btnHeart: $("btnHeart"),
+        heartIcon: $("heartIcon"),
+        btnVideoInfo: $("btnVideoInfo"),
+        volAnchor: $("volAnchor"),
+        btnMute: $("btnMute"),
+        volIcon: $("volIcon"),
+        volTrack: $("volTrack"),
+        volFill: $("volFill"),
+        volThumb: $("volThumb"),
+        volVal: $("volVal"),
+        btnOpenFavs: $("btnOpenFavs"),
+        favCountBadge: $("favCountBadge"),
+        btnOpenSearch: $("btnOpenSearch"),
+        progressTrack: $("progressTrack"),
+        progressFill: $("progressFill"),
+        progressThumb: $("progressThumb"),
+        timeCur: $("timeCur"),
+        timeDur: $("timeDur"),
+        btnPrev: $("btnPrev"),
+        btnPlayPause: $("btnPlayPause"),
+        playPauseIcon: $("playPauseIcon"),
+        btnNext: $("btnNext"),
+        onboardingOverlay: $("onboardingOverlay"),
+        onboardBili: $("onboardBili"),
+        onboardYt: $("onboardYt"),
+        btnStartApp: $("btnStartApp"),
+        searchOverlay: $("searchOverlay"),
+        searchForm: $("searchForm"),
+        searchInput: $("searchInput"),
+        quickTags: $("quickTags"),
+        videoInfoOverlay: $("videoInfoOverlay"),
+        infoCoverWrap: $("infoCoverWrap"),
+        infoCoverSvg: $("infoCoverSvg"),
+        videoInfoCard: $("videoInfoCard"),
+        videoDescBox: $("videoDescBox"),
+        btnCopyUrl: $("btnCopyUrl"),
+        favsOverlay: $("favsOverlay"),
+        favsHeaderTitle: $("favsHeaderTitle"),
+        favListContainer: $("favListContainer"),
+        btnPlayAllFavs: $("btnPlayAllFavs"),
+        btnToggleFavMode: $("btnToggleFavMode"),
+        favModeIcon: $("favModeIcon"),
+        favModeText: $("favModeText"),
+        btnMultiSelect: $("btnMultiSelect"),
+        btnSelectAll: $("btnSelectAll"),
+        btnBatchDelete: $("btnBatchDelete"),
+        batchDelCount: $("batchDelCount"),
+        hoverTip: $("hoverTip"),
+        settingsOverlay: $("settingsOverlay"),
+        swBili: $("swBili"),
+        swYt: $("swYt"),
+        btnEndLoop: $("btnEndLoop"),
+        btnEndPause: $("btnEndPause"),
+        btnSetFavLoop: $("btnSetFavLoop"),
+        btnSetFavSeq: $("btnSetFavSeq"),
+        btnScopeGroup: $("btnScopeGroup"),
+        btnScopeAll: $("btnScopeAll"),
+        timerPresets: $("timerPresets"),
+        customMinInput: $("customMinInput"),
+        swShowCover: $("swShowCover"),
+        btnThemeDark: $("btnThemeDark"),
+        btnThemeLight: $("btnThemeLight"),
+        aboutOverlay: $("aboutOverlay"),
+        toast: $("toast"),
+        dragStrip: document.querySelector(".drag-strip"),
+        playerBody: document.querySelector(".player-body")
+      };
+
+      const appWin = document.querySelector(".app-window");
+      const calmMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+      // 一次性的小动画；系统设了减弱动画时什么也不做
+      function animate(node, frames, duration, easing) {
+        if (calmMotion.matches || !node.animate) return null;
+        return node.animate(frames, { duration, easing: easing || "cubic-bezier(0.22, 1, 0.36, 1)" });
+      }
+
+      // 音频可视化的状态（画法在最后）
+      const viz = { frame: 0, last: 0, level: 1, paint: null };
+
+      // 面板的打开和关上：从点它的那个图标处放大，关上时缩回去，焦点也回到那里
+      const overlays = [
+        el.onboardingOverlay, el.searchOverlay, el.favsOverlay, el.settingsOverlay,
+        el.timerOverlay, el.aboutOverlay, el.videoInfoOverlay
+      ];
+      const overlayMemo = new Map(overlays.map((o) => [o, { from: null, timer: 0 }]));
+
+      function topOverlay() {
+        // 视频信息盖在收藏列表上面，所以排在最后
+        return overlays.filter((o) => o.classList.contains("open")).pop() || null;
+      }
+
+      function syncLayers() {
+        const top = topOverlay();
+        el.dragStrip.inert = Boolean(top);
+        el.playerBody.inert = Boolean(top);
+        overlays.forEach((o) => { o.inert = Boolean(top) && o !== top; });
+      }
+
+      function openOverlay(o, from) {
+        const memo = overlayMemo.get(o);
+        clearTimeout(memo.timer);
+        memo.from = from || null;
+        hideToast();
+        closeMenu();
+        if (from) {
+          const w = appWin.getBoundingClientRect();
+          const r = from.getBoundingClientRect();
+          o.style.transformOrigin = `${r.left + r.width / 2 - w.left}px ${r.top + r.height / 2 - w.top}px`;
+        } else {
+          o.style.transformOrigin = "50% 50%";
+        }
+        o.classList.remove("closing");
+        o.classList.add("open");
+        const scroll = o.querySelector(".overlay-scroll");
+        if (scroll) scroll.scrollTop = 0;
+        syncLayers();
+        o.focus({ preventScroll: true });
+      }
+
+      function closeOverlay(o) {
+        if (!o.classList.contains("open")) return;
+        const memo = overlayMemo.get(o);
+        hideToast();
+        o.classList.remove("open");
+        o.classList.add("closing");
+        clearTimeout(memo.timer);
+        memo.timer = setTimeout(() => o.classList.remove("closing"), 130);
+        syncLayers();
+        const back = [memo.from, topOverlay(), el.btnMenu].find((n) => n && n.isConnected && n.getClientRects().length && !n.closest("[inert]"));
+        if (back) back.focus({ preventScroll: true });
+        wakeVisualizer();
+      }
+
+      let toastTimer = null;
+      function showToast(msg) {
+        el.toast.textContent = msg;
+        el.toast.classList.toggle("in-panel", Boolean(topOverlay()));
+        el.toast.classList.add("show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => el.toast.classList.remove("show"), 1900);
+      }
+
+      function hideToast() {
+        clearTimeout(toastTimer);
+        el.toast.classList.remove("show");
+      }
+
+      function fmtTime(sec) {
+        const s = Math.max(0, Math.floor(sec));
+        const m = Math.floor(s / 60);
+        const r = s % 60;
+        return String(m).padStart(2, "0") + ":" + String(r).padStart(2, "0");
+      }
+
+      function currentTrack() {
+        return CATALOG.find((t) => t.id === state.currentId) || CATALOG[0];
+      }
+
+      function enabledTracks(query) {
+        const allowed = CATALOG.filter((t) => state.sources[t.source]);
+        const pool = allowed.length ? allowed : CATALOG;
+        if (!query || !query.trim() || query === "推荐") return pool;
+        const q = query.trim().toLowerCase();
+        const matched = pool.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            t.tags.some((tag) => tag.includes(q))
+        );
+        return matched.length ? matched : pool;
+      }
+
+      function ratioDimensions(ratio) {
+        if (ratio === "4:3") return { vw: 280, vh: 210, cls: "ratio-4-3" };
+        if (ratio === "1:1") return { vw: 220, vh: 220, cls: "ratio-1-1" };
+        return { vw: 320, vh: 180, cls: "ratio-16-9" };
+      }
+
+      function applyCoverRatio(wrapEl, ratio) {
+        wrapEl.classList.remove("ratio-16-9", "ratio-4-3", "ratio-1-1");
+        wrapEl.classList.add(ratioDimensions(ratio).cls);
+      }
+
+      function renderCoverArt(svgEl, track, prefix) {
+        const [c1, c2, c3] = track.colors;
+        const { vw, vh } = ratioDimensions(track.ratio);
+        const gid = prefix + "_" + track.id;
+        // 光斑的位置由歌曲决定，每首不一样，但同一首总是同一张
+        const n = CATALOG.indexOf(track);
+        const spot = (i) => ((n * 37 + i * 53) % 100) / 100;
+        const glow = (id, color, x, y, r, alpha) =>
+          `<radialGradient id="${gid}_${id}" gradientUnits="userSpaceOnUse" cx="${vw * x}" cy="${vh * y}" r="${vh * r}">` +
+          `<stop offset="0%" stop-color="${color}" stop-opacity="${alpha}" />` +
+          `<stop offset="45%" stop-color="${color}" stop-opacity="${alpha * 0.5}" />` +
+          `<stop offset="100%" stop-color="${color}" stop-opacity="0" />` +
+          `</radialGradient>`;
+        const fill = (id) => `<rect width="${vw}" height="${vh}" fill="url(#${gid}_${id})" />`;
+        const ridge = (y, h) =>
+          `M0 ${vh * (y + h * 0.5)} C${vw * 0.22} ${vh * (y - h)} ${vw * 0.4} ${vh * (y + h * 1.5)} ${vw * 0.62} ${vh * (y + h * 0.3)} ` +
+          `S${vw * 0.9} ${vh * (y - h * 0.5)} ${vw} ${vh * (y + h * 0.1)} V${vh} H0 Z`;
+        svgEl.setAttribute("viewBox", `0 0 ${vw} ${vh}`);
+        svgEl.innerHTML =
+          `<defs>` +
+          `<linearGradient id="${gid}_base" x1="0" y1="0" x2="0.35" y2="1">` +
+          `<stop offset="0%" stop-color="${c1}" />` +
+          `<stop offset="100%" stop-color="${c2}" />` +
+          `</linearGradient>` +
+          `<linearGradient id="${gid}_far" x1="0" y1="0" x2="0" y2="1">` +
+          `<stop offset="0%" stop-color="${c1}" stop-opacity="0.30" />` +
+          `<stop offset="100%" stop-color="${c1}" stop-opacity="0.72" />` +
+          `</linearGradient>` +
+          glow("a", c3, 0.56 + spot(1) * 0.3, 0.5 + spot(2) * 0.18, 0.86, 0.95) +
+          glow("b", c2, 0.06 + spot(3) * 0.26, 0.9, 0.8, 0.8) +
+          `</defs>` +
+          fill("base") + fill("b") + fill("a") +
+          `<path d="${ridge(0.70, 0.10)}" fill="url(#${gid}_far)" />` +
+          `<path d="${ridge(0.86, 0.07)}" fill="${c1}" fill-opacity="0.55" />`;
+      }
+
+      function pickRandomFmTrack(query, avoidCurrent) {
+        const pool = enabledTracks(query);
+        const candidates = avoidCurrent && pool.length > 1
+          ? pool.filter((t) => t.id !== state.currentId)
+          : pool;
+        return candidates[Math.floor(Math.random() * candidates.length)] || pool[0];
+      }
+
+      function playTrack(track, pushHist) {
+        state.currentId = track.id;
+        state.position = 0;
+        state.playing = true;
+        if (pushHist) {
+          state.history.push(track.id);
+          if (state.history.length > 30) state.history.shift();
+        }
+        render();
+      }
+
+      function activeFavoritePool() {
+        const list = state.activeFavGroup
+          ? state.favorites.filter((f) => f.group === state.activeFavGroup)
+          : state.favorites;
+        return list.map((f) => f.id);
+      }
+
+      function isFavorited(id) {
+        return state.favorites.some((f) => f.id === id);
+      }
+
+      function nextTrack(autoEnded) {
+        if (autoEnded && state.endBehavior === "pause") {
+          state.playing = false;
+          state.position = currentTrack().dur;
+          showToast("当前曲目已播完并暂停");
+          render();
+          return;
+        }
+        if (state.mode === "favorites") {
+          const pool = activeFavoritePool();
+          if (pool.length > 0) {
+            const idx = pool.indexOf(state.currentId);
+            if (idx >= 0 && idx + 1 < pool.length) {
+              const next = CATALOG.find((t) => t.id === pool[idx + 1]);
+              if (next) return playTrack(next, true);
+            } else if (state.favPlayMode === "loop") {
+              const first = CATALOG.find((t) => t.id === pool[0]);
+              if (first) return playTrack(first, true);
+            } else {
+              state.playing = false;
+              state.position = currentTrack().dur;
+              showToast(state.activeFavGroup ? `分组「${state.activeFavGroup}」已顺序播完` : "收藏列表已顺序播完");
+              render();
+              return;
+            }
+          }
+        }
+        playTrack(pickRandomFmTrack(state.fmQuery, true), true);
+      }
+
+      function prevTrack() {
+        if (state.position > 4) {
+          state.position = 0;
+          render();
+          return;
+        }
+        if (state.mode === "favorites") {
+          const pool = activeFavoritePool();
+          if (pool.length > 0) {
+            const idx = pool.indexOf(state.currentId);
+            const prevIdx = idx > 0 ? idx - 1 : pool.length - 1;
+            const t = CATALOG.find((x) => x.id === pool[prevIdx]);
+            if (t) return playTrack(t, false);
+          }
+        }
+        if (state.history.length > 1) {
+          state.history.pop();
+          const prevId = state.history[state.history.length - 1];
+          const t = CATALOG.find((x) => x.id === prevId);
+          if (t) return playTrack(t, false);
+        }
+        state.position = 0;
+        render();
+      }
+
+      function renderVideoInfo(trackOverride) {
+        if (trackOverride) state.infoTrackId = trackOverride.id;
+        const t = (state.infoTrackId && CATALOG.find((x) => x.id === state.infoTrackId)) || currentTrack();
+        applyCoverRatio(el.infoCoverWrap, t.ratio);
+        renderCoverArt(el.infoCoverSvg, t, "info");
+        el.videoInfoCard.innerHTML =
+          `<div class="arch-row"><span>标题</span><span class="arch-val">${t.title}</span></div>` +
+          `<div class="arch-row"><span>UP 主 / 频道</span><span class="arch-val">${t.artist}</span></div>` +
+          `<div class="arch-row"><span>来源平台</span><span class="arch-val">${t.source === "bilibili" ? "Bilibili" : "YouTube"}</span></div>` +
+          `<div class="arch-row"><span>音频流</span><span class="arch-val">${t.quality}</span></div>` +
+          `<div class="arch-row"><span>时长 / 封面</span><span class="arch-val">${fmtTime(t.dur)} · ${t.ratio}</span></div>` +
+          `<div class="arch-row"><span>原视频链接</span><a class="url-link arch-val" href="${t.url}" target="_blank" rel="noopener noreferrer" title="${t.url}">${t.url.replace(/^https:\/\/(www\.)?/, "")}</a></div>`;
+        el.videoDescBox.textContent = t.desc || "暂无视频简介";
+      }
+
+      function toggleSelectId(id) {
+        const idx = state.selectedFavIds.indexOf(id);
+        if (idx >= 0) state.selectedFavIds.splice(idx, 1);
+        else state.selectedFavIds.push(id);
+      }
+
+      function renderFavoritesToolbar() {
+        el.favsHeaderTitle.innerHTML = `收藏列表<span class="title-count">${state.favorites.length}</span>`;
+        el.btnPlayAllFavs.disabled = state.favorites.length === 0;
+
+        // Single toggle button for Loop / Sequential
+        if (state.favPlayMode === "loop") {
+          el.favModeText.textContent = "列表循环";
+          el.favModeIcon.innerHTML =
+            `<polyline points="17 1 21 5 17 9"></polyline>` +
+            `<path d="M3 11V9a4 4 0 0 1 4-4h14"></path>` +
+            `<polyline points="7 23 3 19 7 15"></polyline>` +
+            `<path d="M21 13v2a4 4 0 0 1-4 4H3"></path>`;
+        } else {
+          el.favModeText.textContent = "顺序播放";
+          el.favModeIcon.innerHTML =
+            `<polyline points="16 3 21 8 16 13"></polyline>` +
+            `<line x1="3" y1="8" x2="21" y2="8"></line>` +
+            `<line x1="3" y1="16" x2="17" y2="16"></line>`;
+        }
+
+        // Multi-select state (icon-only toolbar, select-all icon on left)
+        const inMulti = state.multiSelect && state.favorites.length > 0;
+        if (!inMulti && state.multiSelect) {
+          state.multiSelect = false;
+          state.selectedFavIds = [];
+        }
+        const selCount = state.selectedFavIds.length;
+        const allSelected = state.favorites.length > 0 && selCount === state.favorites.length;
+
+        el.btnPlayAllFavs.classList.toggle("hidden", inMulti);
+        el.btnToggleFavMode.classList.toggle("hidden", inMulti);
+        el.btnSelectAll.classList.toggle("hidden", !inMulti);
+        el.btnSelectAll.classList.toggle("active", allSelected);
+        el.btnSelectAll.title = allSelected ? "取消全选" : "全选";
+        el.btnSelectAll.setAttribute("aria-label", allSelected ? "取消全选" : "全选");
+
+        el.btnBatchDelete.classList.toggle("hidden", !inMulti);
+        el.btnBatchDelete.disabled = selCount === 0;
+        el.btnBatchDelete.title = selCount > 0 ? `删除选中项 (${selCount})` : "删除选中项";
+        el.batchDelCount.textContent = selCount > 0 ? String(selCount) : "";
+
+        el.btnMultiSelect.classList.toggle("active", inMulti);
+        el.btnMultiSelect.disabled = state.favorites.length === 0;
+        el.btnMultiSelect.title = inMulti ? "退出多选" : "多选";
+        el.btnMultiSelect.setAttribute("aria-label", inMulti ? "退出多选" : "多选");
+
+      }
+
+      // 先按最新的数据重画，再让留下来的行从原来的位置滑过来，中途再点什么都不会错
+      function redrawSliding() {
+        const parts = () => [...el.favListContainer.querySelectorAll("[data-key]")];
+        const before = new Map(parts().map((n) => [n.dataset.key, n.getBoundingClientRect().top]));
+        render();
+        let last = null;
+        parts().forEach((n) => {
+          const gap = (before.get(n.dataset.key) ?? NaN) - n.getBoundingClientRect().top;
+          if (Math.abs(gap) > 1) last = animate(n, [{ transform: `translateY(${gap}px)` }, { transform: "none" }], 220) || last;
+        });
+        if (!last) return;
+        el.favListContainer.classList.add("sliding");
+        last.onfinish = () => el.favListContainer.classList.remove("sliding");
+      }
+
+      // 重画列表以后，键盘焦点回到原来那一行；那一行没了就给同一位置的下一行
+      function favFocusKeeper() {
+        const at = document.activeElement;
+        const host = at && el.favListContainer.contains(at) ? at.closest("[data-key]") : null;
+        if (!host) return () => {};
+        const key = host.dataset.key;
+        const idx = [...el.favListContainer.querySelectorAll("[data-key]")].indexOf(host);
+        const cls = at === host ? "" : "." + at.className.split(" ").pop();
+        return () => {
+          const all = [...el.favListContainer.querySelectorAll("[data-key]")];
+          const same = all.find((n) => n.dataset.key === key);
+          const node = same ? (cls && same.querySelector(cls)) || same : all[Math.min(idx, all.length - 1)];
+          (node || el.favsOverlay).focus({ preventScroll: true });
+        };
+      }
+
+      // 整行可点的东西，键盘也能选中和按下
+      function asButton(node) {
+        node.tabIndex = 0;
+        node.setAttribute("role", "button");
+        node.addEventListener("keydown", (e) => {
+          if (e.target !== node || (e.key !== "Enter" && e.key !== " ")) return;
+          e.preventDefault();
+          node.click();
+        });
+      }
+
+      function renderFavoritesList() {
+        renderFavoritesToolbar();
+        if (!state.favorites.some((f) => (f.group || "默认收藏") === state.renamingGroup)) state.renamingGroup = null;
+        if (state.favorites.length === 0) {
+          state.multiSelect = false;
+          state.selectedFavIds = [];
+          el.favListContainer.innerHTML =
+            `<div class="empty-box">` +
+            `<div class="empty-title">还没有收藏歌曲</div>` +
+            `<div>收藏后会自动按当前搜索关键词分组</div>` +
+            `</div>`;
+          return;
+        }
+
+        // Preserve insertion order of groups
+        const groupMap = new Map();
+        state.favorites.forEach((fav) => {
+          const g = fav.group || "默认收藏";
+          if (!groupMap.has(g)) groupMap.set(g, []);
+          groupMap.get(g).push(fav);
+        });
+
+        const frag = document.createDocumentFragment();
+        groupMap.forEach((items, groupName) => {
+          const isCollapsed = Boolean(state.collapsedGroups[groupName]);
+          const grpEl = document.createElement("div");
+          grpEl.className = "fav-group" + (isCollapsed ? " collapsed" : "");
+
+          // Group Header (click to expand / collapse)
+          const hdr = document.createElement("div");
+          hdr.className = "fav-group-hdr";
+          hdr.addEventListener("click", (e) => {
+            if (e.target.closest(".fav-group-actions") || e.target.closest(".rename-input")) return;
+            const folded = !state.collapsedGroups[groupName];
+            state.collapsedGroups[groupName] = folded;
+            grpEl.classList.toggle("collapsed", folded);
+            hdr.setAttribute("aria-expanded", String(!folded));
+          });
+          asButton(hdr);
+          hdr.dataset.key = "group:" + groupName;
+          hdr.setAttribute("aria-expanded", String(!isCollapsed));
+
+          const titleWrap = document.createElement("div");
+          titleWrap.className = "fav-group-title-wrap";
+
+          const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+          chev.setAttribute("class", "fav-chevron");
+          chev.setAttribute("viewBox", "0 0 24 24");
+          chev.setAttribute("fill", "none");
+          chev.setAttribute("stroke", "currentColor");
+          chev.setAttribute("stroke-width", "2.2");
+          chev.setAttribute("stroke-linecap", "round");
+          chev.setAttribute("stroke-linejoin", "round");
+          chev.innerHTML = `<polyline points="6 9 12 15 18 9"></polyline>`;
+          titleWrap.appendChild(chev);
+
+          if (state.renamingGroup === groupName) {
+            const inp = document.createElement("input");
+            inp.type = "text";
+            inp.className = "rename-input";
+            inp.value = groupName;
+            inp.setAttribute("aria-label", "重命名分组");
+            let done = false;
+            const commit = () => {
+              if (done) return;
+              done = true;
+              const nextName = inp.value.trim();
+              state.renamingGroup = null;
+              if (nextName && nextName !== groupName) {
+                state.favorites.forEach((f) => {
+                  if (f.group === groupName) f.group = nextName;
+                });
+                if (state.activeFavGroup === groupName) state.activeFavGroup = nextName;
+                if (groupName in state.collapsedGroups) {
+                  if (!(nextName in state.collapsedGroups)) state.collapsedGroups[nextName] = state.collapsedGroups[groupName];
+                  delete state.collapsedGroups[groupName];
+                }
+                persist();
+                showToast(`已重命名为「${nextName}」`);
+              }
+              renderFavoritesList();
+            };
+            inp.addEventListener("keydown", (e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                const name = inp.value.trim() || groupName;
+                commit();
+                [...el.favListContainer.querySelectorAll(".fav-group-hdr")].find((n) => n.dataset.key === "group:" + name)?.focus({ preventScroll: true });
+              }
+              else if (e.key === "Escape") { e.stopPropagation(); done = true; state.renamingGroup = null; renderFavoritesList(); }
+            });
+            inp.addEventListener("blur", commit);
+            titleWrap.appendChild(inp);
+            setTimeout(() => { inp.focus({ preventScroll: true }); inp.select(); }, 0);
+          } else {
+            const nameSpan = document.createElement("span");
+            nameSpan.className = "fav-group-name";
+            nameSpan.textContent = groupName;
+            nameSpan.title = "双击重命名分组";
+            nameSpan.addEventListener("dblclick", (e) => {
+              e.stopPropagation();
+              state.renamingGroup = groupName;
+              renderFavoritesList();
+            });
+            const cntSpan = document.createElement("span");
+            cntSpan.className = "fav-group-count";
+            cntSpan.textContent = String(items.length);
+            titleWrap.appendChild(nameSpan);
+            titleWrap.appendChild(cntSpan);
+          }
+
+          const actions = document.createElement("div");
+          actions.className = "fav-group-actions";
+
+          const btnPlayGrp = document.createElement("button");
+          btnPlayGrp.type = "button";
+          btnPlayGrp.className = "mini-icon-btn";
+          btnPlayGrp.title = `播放分组「${groupName}」`;
+          btnPlayGrp.setAttribute("aria-label", `播放分组 ${groupName}`);
+          btnPlayGrp.innerHTML = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 5.5a1 1 0 0 1 1.54-.84l10 6.5a1 1 0 0 1 0 1.68l-10 6.5A1 1 0 0 1 7 18.5v-13Z"></path></svg>`;
+          btnPlayGrp.addEventListener("click", () => {
+            const first = CATALOG.find((x) => x.id === items[0].id);
+            if (!first) return;
+            state.mode = "favorites";
+            state.activeFavGroup = groupName;
+            playTrack(first, true);
+            closeOverlay(el.favsOverlay);
+            showToast(`正在播放分组「${groupName}」`);
+          });
+
+          const btnRename = document.createElement("button");
+          btnRename.type = "button";
+          btnRename.className = "mini-icon-btn";
+          btnRename.title = "重命名分组";
+          btnRename.setAttribute("aria-label", `重命名分组 ${groupName}`);
+          btnRename.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"></path></svg>`;
+          btnRename.addEventListener("click", () => {
+            state.renamingGroup = groupName;
+            renderFavoritesList();
+          });
+
+          actions.appendChild(btnPlayGrp);
+          actions.appendChild(btnRename);
+          hdr.appendChild(titleWrap);
+          hdr.appendChild(actions);
+          grpEl.appendChild(hdr);
+
+          // Group Items
+          const fold = document.createElement("div");
+          fold.className = "fav-fold";
+          const list = document.createElement("div");
+          list.className = "fav-list";
+          fold.appendChild(list);
+
+          items.forEach((fav) => {
+            const t = CATALOG.find((x) => x.id === fav.id);
+            if (!t) return;
+            const isCur = state.mode === "favorites" && state.currentId === t.id;
+            const isSel = state.selectedFavIds.includes(t.id);
+            const row = document.createElement("div");
+            row.className = "fav-item" + (isCur ? " playing" : "") + (isSel ? " selected" : "");
+            row.title = state.multiSelect ? "点击勾选" : "点击播放 · 右键多选";
+
+            const checkHtml = state.multiSelect
+              ? `<span class="fav-check"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg></span>`
+              : "";
+            const delHtml = state.multiSelect
+              ? ""
+              : `<div class="fav-row-actions">` +
+                `<button type="button" class="fav-row-btn fav-info-btn" aria-label="查看视频信息" title="查看视频信息"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="16" x2="12" y2="12"></line><circle cx="12" cy="8" r="0.6" fill="currentColor"></circle></svg></button>` +
+                `<button type="button" class="fav-row-btn fav-del" aria-label="移出收藏" title="移出收藏"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg></button>` +
+                `</div>`;
+
+            row.innerHTML =
+              checkHtml +
+              `<svg class="fav-thumb" viewBox="0 0 320 180" preserveAspectRatio="xMidYMid slice"></svg>` +
+              `<div class="fav-info">` +
+              `  <div class="fav-name">${t.title}</div>` +
+              `  <div class="fav-sub">${t.artist} · ${t.source === "bilibili" ? "Bilibili" : "YouTube"} · ${fmtTime(t.dur)}</div>` +
+              `</div>` +
+              delHtml;
+
+            renderCoverArt(row.querySelector(".fav-thumb"), t, "fav");
+            asButton(row);
+            row.dataset.key = "row:" + t.id;
+
+            row.addEventListener("click", (e) => {
+              if (e.target.closest(".fav-row-actions")) return;
+              if (state.multiSelect) {
+                toggleSelectId(t.id);
+                row.classList.toggle("selected", state.selectedFavIds.includes(t.id));
+                renderFavoritesToolbar();
+                return;
+              }
+              state.mode = "favorites";
+              state.activeFavGroup = state.favClickScope === "group" ? groupName : null;
+              playTrack(t, true);
+              closeOverlay(el.favsOverlay);
+              const scopeTxt = state.activeFavGroup ? `分组「${state.activeFavGroup}」` : "全部收藏";
+              showToast(`播放 ${scopeTxt}：${t.title}`);
+            });
+
+            row.addEventListener("contextmenu", (e) => {
+              e.preventDefault();
+              state.multiSelect = true;
+              if (!state.selectedFavIds.includes(t.id)) state.selectedFavIds.push(t.id);
+              renderFavoritesList();
+              showToast("已进入多选模式，可继续勾选或批量删除");
+            });
+
+            const infoBtn = row.querySelector(".fav-info-btn");
+            if (infoBtn) {
+              infoBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                renderVideoInfo(t);
+                openOverlay(el.videoInfoOverlay, infoBtn);
+              });
+            }
+
+            const delBtn = row.querySelector(".fav-del");
+            if (delBtn) {
+              delBtn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                state.favorites = state.favorites.filter((f) => f.id !== t.id);
+                state.selectedFavIds = state.selectedFavIds.filter((id) => id !== t.id);
+                persist();
+                showToast(`已移出收藏：${t.title}`);
+                redrawSliding();
+              });
+            }
+
+            list.appendChild(row);
+          });
+
+          grpEl.appendChild(fold);
+          frag.appendChild(grpEl);
+        });
+
+        const keepTop = el.favListContainer.scrollTop;
+        const refocus = favFocusKeeper();
+        el.favListContainer.replaceChildren(frag);
+        el.favListContainer.scrollTop = keepTop;
+        refocus();
+      }
+
+      // 界面上现在显示的是什么；没变的就不重画
+      const shown = { trackId: null, icon: null, theme: null };
+
+      // 换歌：新封面盖在旧封面上淡入，标题跟着轻轻上浮
+      function renderTrack(track) {
+        const first = shown.trackId === null;
+        shown.trackId = track.id;
+        if (!first && state.showCover && !calmMotion.matches) {
+          el.coverWrap.querySelectorAll(".leaving").forEach((n) => n.remove());
+          const old = el.coverSvg.cloneNode(true);
+          old.removeAttribute("id");
+          old.setAttribute("class", "cover-art leaving");
+          // 旧图里的渐变换个名字，免得和新图撞上
+          old.innerHTML = old.innerHTML.replaceAll("main_", "old_");
+          el.coverSvg.after(old);
+          const fade = animate(old, [{ opacity: 1 }, { opacity: 0 }], 360, "ease");
+          if (fade) fade.onfinish = () => old.remove();
+          else old.remove();
+        }
+        applyCoverRatio(el.coverWrap, track.ratio);
+        renderCoverArt(el.coverSvg, track, "main");
+        el.vinylStage.style.setProperty("--label-a", track.colors[0]);
+        el.vinylStage.style.setProperty("--label-b", track.colors[1]);
+        el.vinylStage.style.setProperty("--label-c", track.colors[2]);
+        appWin.style.setProperty("--tint", track.colors[1]);
+        el.sourceTag.textContent = track.source === "bilibili" ? "Bilibili" : "YouTube";
+        el.sourceTag.className = "source-tag " + (track.source === "bilibili" ? "bili" : "yt");
+        el.trackTitle.textContent = track.title;
+        el.trackTitle.title = track.title;
+        el.trackArtist.textContent = track.artist;
+        if (!first) {
+          [el.trackTitle, el.trackArtist].forEach((n) =>
+            animate(n, [{ opacity: 0, transform: "translateY(5px)" }, { opacity: 1, transform: "none" }], 320)
+          );
+        }
+      }
+
+      // 每秒会变的只有这些：进度、唱臂、倒计时
+      function renderTick() {
+        const track = currentTrack();
+        const ratio = track.dur > 0 ? Math.min(1, Math.max(0, state.position / track.dur)) : 0;
+        const pct = ratio * 100;
+        el.progressFill.style.width = pct + "%";
+        el.progressThumb.style.left = pct + "%";
+        el.progressTrack.setAttribute("aria-valuenow", String(Math.round(pct)));
+        el.progressTrack.setAttribute("aria-valuetext", `${fmtTime(state.position)} / ${fmtTime(track.dur)}`);
+        el.timeCur.textContent = fmtTime(state.position);
+        el.timeDur.textContent = fmtTime(track.dur);
+        el.vinylStage.style.setProperty("--arm", (-1 + ratio * 24).toFixed(2) + "deg");
+
+        const running = state.sleepRemainingSec > 0;
+        const left = running ? fmtTime(state.sleepRemainingSec) : "";
+        el.timerPill.classList.toggle("visible", running);
+        el.timerRingBox.classList.toggle("visible", running);
+        el.timerInputCard.classList.toggle("hidden", running);
+        el.btnCancelTimer.classList.toggle("visible", running);
+        el.menuTimerCountdown.textContent = left;
+        const ring = 2 * Math.PI * 94;
+        el.timerRingFg.style.strokeDasharray = String(ring);
+        if (running) {
+          el.timerText.textContent = left;
+          el.timerRingTime.textContent = left;
+          const total = Math.max(1, state.sleepTotalSec || state.sleepRemainingSec);
+          el.timerRingFg.style.strokeDashoffset = String(ring * (1 - Math.min(1, state.sleepRemainingSec / total)));
+        }
+      }
+
+      function render() {
+        document.documentElement.setAttribute("data-theme", state.theme);
+        const track = currentTrack();
+        if (shown.theme !== state.theme) {
+          shown.theme = state.theme;
+          viz.paint = null;
+        }
+
+        el.coverWrap.classList.toggle("hidden", !state.showCover);
+        el.coverWrap.classList.toggle("is-playing", state.playing);
+        el.coverWrap.classList.toggle("is-paused", !state.playing);
+        el.vinylStage.classList.toggle("visible", !state.showCover);
+        el.vinylStage.classList.toggle("is-playing", state.playing);
+        if (shown.trackId !== track.id) renderTrack(track);
+        renderTick();
+
+        const iconState = state.playing ? "pause" : "play";
+        if (shown.icon !== iconState) {
+          if (shown.icon) animate(el.playPauseIcon, [{ opacity: 0, transform: "scale(0.6)" }, { opacity: 1, transform: "scale(1)" }], 220);
+          shown.icon = iconState;
+        }
+        if (state.playing) {
+          el.playPauseIcon.innerHTML =
+            `<rect x="6" y="5" width="4" height="14" rx="1.4"></rect>` +
+            `<rect x="14" y="5" width="4" height="14" rx="1.4"></rect>`;
+        } else {
+          el.playPauseIcon.innerHTML =
+            `<path d="M7.5 5.6a1.1 1.1 0 0 1 1.66-.95l10.2 6.4a1.1 1.1 0 0 1 0 1.9l-10.2 6.4a1.1 1.1 0 0 1-1.66-.95V5.6Z"></path>`;
+        }
+
+        const isFav = isFavorited(track.id);
+        el.btnHeart.classList.toggle("fav-active", isFav);
+        el.heartIcon.setAttribute("fill", isFav ? "currentColor" : "none");
+        el.favCountBadge.textContent = state.favorites.length > 0 ? String(state.favorites.length) : "";
+
+        // Volume vertical slider & icon
+        const effVol = state.muted ? 0 : state.volume;
+        el.volFill.style.height = effVol + "%";
+        el.volThumb.style.bottom = effVol + "%";
+        el.volVal.textContent = String(effVol);
+        el.volTrack.setAttribute("aria-valuenow", String(effVol));
+        if (effVol === 0) {
+          el.volIcon.innerHTML =
+            `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>` +
+            `<line x1="22" y1="9" x2="16" y2="15"></line>` +
+            `<line x1="16" y1="9" x2="22" y2="15"></line>`;
+        } else if (effVol < 50) {
+          el.volIcon.innerHTML =
+            `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>` +
+            `<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>`;
+        } else {
+          el.volIcon.innerHTML =
+            `<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>` +
+            `<path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>` +
+            `<path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>`;
+        }
+
+        el.btnPlayPause.title = state.playing ? "暂停" : "播放";
+        el.quickTags.querySelectorAll(".timer-chip").forEach((chip) => {
+          chip.classList.toggle("active", state.mode === "fm" && chip.getAttribute("data-q") === state.fmQuery);
+        });
+
+        el.onboardBili.classList.toggle("selected", state.sources.bilibili);
+        el.onboardYt.classList.toggle("selected", state.sources.youtube);
+        el.btnStartApp.disabled = !state.sources.bilibili && !state.sources.youtube;
+
+        el.swBili.classList.toggle("on", state.sources.bilibili);
+        el.swBili.setAttribute("aria-checked", String(state.sources.bilibili));
+        el.swYt.classList.toggle("on", state.sources.youtube);
+        el.swYt.setAttribute("aria-checked", String(state.sources.youtube));
+        el.btnEndLoop.classList.toggle("active", state.endBehavior === "loop");
+        el.btnEndPause.classList.toggle("active", state.endBehavior === "pause");
+        el.btnSetFavLoop.classList.toggle("active", state.favPlayMode === "loop");
+        el.btnSetFavSeq.classList.toggle("active", state.favPlayMode === "sequential");
+        el.btnScopeGroup.classList.toggle("active", state.favClickScope === "group");
+        el.btnScopeAll.classList.toggle("active", state.favClickScope === "all");
+        el.swShowCover.classList.toggle("on", state.showCover);
+        el.swShowCover.setAttribute("aria-checked", String(state.showCover));
+        el.btnThemeDark.classList.toggle("active", state.theme === "dark");
+        el.btnThemeLight.classList.toggle("active", state.theme === "light");
+
+        // 正在重命名时不重画，免得输入到一半被打断
+        if (el.favsOverlay.classList.contains("open") && !state.renamingGroup) renderFavoritesList();
+        if (el.videoInfoOverlay.classList.contains("open")) renderVideoInfo();
+        wakeVisualizer();
+      }
+
+      // Menu
+      function openMenu() {
+        state.menuOpen = true;
+        el.menuBackdrop.classList.add("open");
+        el.dropdownMenu.classList.remove("closing");
+        el.dropdownMenu.classList.add("open");
+        el.btnMenu.setAttribute("aria-expanded", "true");
+      }
+
+      function closeMenu() {
+        if (!state.menuOpen) return;
+        state.menuOpen = false;
+        el.menuBackdrop.classList.remove("open");
+        el.dropdownMenu.classList.remove("open");
+        el.dropdownMenu.classList.add("closing");
+        el.btnMenu.setAttribute("aria-expanded", "false");
+        setTimeout(() => el.dropdownMenu.classList.remove("closing"), 125);
+      }
+
+      el.btnMenu.addEventListener("click", (e) => {
+        if (state.menuOpen) return closeMenu();
+        openMenu();
+        if (e.detail === 0) el.dropdownMenu.querySelector(".menu-item").focus(); // 用键盘打开的
+      });
+      el.dropdownMenu.addEventListener("keydown", (e) => {
+        if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+        e.preventDefault();
+        const items = [...el.dropdownMenu.querySelectorAll(".menu-item")];
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        items[(items.indexOf(document.activeElement) + step + items.length) % items.length].focus();
+      });
+      el.dropdownMenu.addEventListener("focusout", (e) => {
+        if (e.relatedTarget && !el.dropdownMenu.contains(e.relatedTarget) && e.relatedTarget !== el.btnMenu) closeMenu();
+      });
+      el.menuBackdrop.addEventListener("click", closeMenu);
+
+      $("menuTimer").addEventListener("click", () => {
+        closeMenu();
+        openOverlay(el.timerOverlay, el.btnMenu);
+        if (state.sleepRemainingSec === 0) el.customMinInput.focus({ preventScroll: true });
+      });
+
+      $("menuSettings").addEventListener("click", () => {
+        closeMenu();
+        openOverlay(el.settingsOverlay, el.btnMenu);
+      });
+
+      $("menuAbout").addEventListener("click", () => {
+        closeMenu();
+        openOverlay(el.aboutOverlay, el.btnMenu);
+      });
+
+      el.timerPill.addEventListener("click", () => openOverlay(el.timerOverlay, el.timerPill));
+
+      $("btnCloseTimer").addEventListener("click", () => closeOverlay(el.timerOverlay));
+      $("btnCloseSearch").addEventListener("click", () => closeOverlay(el.searchOverlay));
+      $("btnCloseVideoInfo").addEventListener("click", () => closeOverlay(el.videoInfoOverlay));
+      $("btnCloseFavs").addEventListener("click", () => {
+        state.multiSelect = false;
+        state.selectedFavIds = [];
+        state.renamingGroup = null;
+        closeOverlay(el.favsOverlay);
+      });
+      $("btnCloseSettings").addEventListener("click", () => { hideSettingTip(); closeOverlay(el.settingsOverlay); });
+      $("btnCloseAbout").addEventListener("click", () => closeOverlay(el.aboutOverlay));
+
+      // Esc 一层一层往外退：菜单、多选、面板。首次引导要选完才能走，不响应
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || e.isComposing) return;
+        if (state.menuOpen) {
+          closeMenu();
+          el.btnMenu.focus();
+          return;
+        }
+        const top = topOverlay();
+        if (!top || top === el.onboardingOverlay) return;
+        if (top === el.favsOverlay && state.multiSelect) el.btnMultiSelect.click();
+        else top.querySelector(".overlay-header .icon-btn").click();
+      });
+
+      // Action row handlers
+      el.btnHeart.addEventListener("click", () => {
+        const t = currentTrack();
+        const idx = state.favorites.findIndex((f) => f.id === t.id);
+        if (idx >= 0) {
+          state.favorites.splice(idx, 1);
+          showToast(`已取消收藏：${t.title}`);
+        } else {
+          const grp = (state.fmQuery || "").trim() || "默认收藏";
+          state.favorites.unshift({ id: t.id, group: grp });
+          showToast(`已收藏到分组「${grp}」`);
+          animate(el.heartIcon, [{ transform: "scale(1)" }, { transform: "scale(0.78)", offset: 0.25 }, { transform: "scale(1.16)", offset: 0.6 }, { transform: "scale(1)" }], 360, "ease-out");
+        }
+        persist();
+        render();
+      });
+
+      el.btnVideoInfo.addEventListener("click", () => {
+        state.infoTrackId = null;
+        renderVideoInfo(currentTrack());
+        openOverlay(el.videoInfoOverlay, el.btnVideoInfo);
+      });
+
+      el.btnCopyUrl.addEventListener("click", () => {
+        const url = ((state.infoTrackId && CATALOG.find((x) => x.id === state.infoTrackId)) || currentTrack()).url;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(url).then(() => showToast("已复制视频链接")).catch(() => showToast("复制失败，请右键复制上面的链接"));
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = url;
+          document.body.appendChild(ta);
+          ta.select();
+          try { document.execCommand("copy"); } catch (_) {}
+          document.body.removeChild(ta);
+          showToast("已复制视频链接");
+        }
+      });
+
+      el.btnOpenFavs.addEventListener("click", () => {
+        renderFavoritesList();
+        openOverlay(el.favsOverlay, el.btnOpenFavs);
+      });
+
+      el.btnOpenSearch.addEventListener("click", () => {
+        openOverlay(el.searchOverlay, el.btnOpenSearch);
+        el.searchInput.focus({ preventScroll: true });
+        el.searchInput.select();
+      });
+
+      function startFmQuery(q) {
+        const kw = (q || "").trim() || "推荐";
+        state.mode = "fm";
+        state.fmQuery = kw;
+        closeOverlay(el.searchOverlay);
+        playTrack(pickRandomFmTrack(kw, false), true);
+        showToast(`随机 FM：${kw}`);
+      }
+
+      el.searchForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        startFmQuery(el.searchInput.value);
+      });
+
+      el.quickTags.addEventListener("click", (e) => {
+        const btn = e.target.closest(".timer-chip");
+        if (!btn) return;
+        const q = btn.getAttribute("data-q");
+        el.searchInput.value = q;
+        startFmQuery(q);
+      });
+
+      // Onboarding
+      [el.onboardBili, el.onboardYt].forEach((card) => {
+        card.addEventListener("click", () => {
+          const src = card.getAttribute("data-source");
+          state.sources[src] = !state.sources[src];
+          persist();
+          render();
+        });
+      });
+
+      el.btnStartApp.addEventListener("click", () => {
+        if (!state.sources.bilibili && !state.sources.youtube) return;
+        closeOverlay(el.onboardingOverlay);
+        state.mode = "fm";
+        playTrack(pickRandomFmTrack(state.fmQuery, false), true);
+        showToast("已进入随机 FM");
+      });
+
+      // Transport
+      el.btnPlayPause.addEventListener("click", () => {
+        const t = currentTrack();
+        // 播完停住以后再按播放，从头开始，不然下一秒又会停住
+        if (!state.playing && state.position >= t.dur) state.position = 0;
+        state.playing = !state.playing;
+        render();
+      });
+      el.btnNext.addEventListener("click", () => nextTrack(false));
+      el.btnPrev.addEventListener("click", prevTrack);
+
+      // Favorites toolbar
+      el.btnPlayAllFavs.addEventListener("click", () => {
+        if (state.favorites.length === 0) return;
+        const first = CATALOG.find((x) => x.id === state.favorites[0].id);
+        if (!first) return;
+        state.mode = "favorites";
+        state.activeFavGroup = null;
+        playTrack(first, true);
+        closeOverlay(el.favsOverlay);
+        showToast("正在播放全部收藏");
+      });
+
+      el.btnToggleFavMode.addEventListener("click", () => {
+        state.favPlayMode = state.favPlayMode === "loop" ? "sequential" : "loop";
+        persist();
+        render();
+        showToast(state.favPlayMode === "loop" ? "已切换为列表循环" : "已切换为顺序播放");
+      });
+
+      el.btnMultiSelect.addEventListener("click", () => {
+        state.multiSelect = !state.multiSelect;
+        if (!state.multiSelect) state.selectedFavIds = [];
+        renderFavoritesList();
+      });
+
+      el.btnSelectAll.addEventListener("click", () => {
+        if (state.selectedFavIds.length === state.favorites.length) {
+          state.selectedFavIds = [];
+        } else {
+          state.selectedFavIds = state.favorites.map((f) => f.id);
+        }
+        renderFavoritesList();
+      });
+
+      el.btnBatchDelete.addEventListener("click", () => {
+        const count = state.selectedFavIds.length;
+        if (count === 0) return;
+        const drop = new Set(state.selectedFavIds);
+        state.favorites = state.favorites.filter((f) => !drop.has(f.id));
+        state.selectedFavIds = [];
+        state.multiSelect = false;
+        persist();
+        showToast(`已批量删除 ${count} 首收藏`);
+        redrawSliding();
+      });
+
+      el.btnScopeGroup.addEventListener("click", () => { state.favClickScope = "group"; persist(); render(); });
+      el.btnScopeAll.addEventListener("click", () => { state.favClickScope = "all"; persist(); render(); });
+
+      // Settings hover tooltip (shows only when hovering setting label text)
+      let tipTimer = 0;
+      function showSettingTip(target) {
+        const text = target.getAttribute("data-tip");
+        if (!text) return;
+        el.hoverTip.textContent = text;
+        el.hoverTip.classList.add("visible");
+        const winRect = appWin.getBoundingClientRect();
+        const tRect = target.getBoundingClientRect();
+        const tipW = el.hoverTip.offsetWidth || 220;
+        const tipH = el.hoverTip.offsetHeight || 40;
+        let left = tRect.left - winRect.left;
+        left = Math.max(14, Math.min(left, winRect.width - tipW - 14));
+        let top = tRect.top - winRect.top - tipH - 8;
+        if (top < 14) top = tRect.bottom - winRect.top + 8;
+        el.hoverTip.style.left = left + "px";
+        el.hoverTip.style.top = top + "px";
+      }
+      // 停一会儿才出现；已经开着一个时，移到旁边的马上换
+      function queueSettingTip(target) {
+        clearTimeout(tipTimer);
+        if (el.hoverTip.classList.contains("visible")) return showSettingTip(target);
+        tipTimer = setTimeout(() => showSettingTip(target), 350);
+      }
+      function hideSettingTip() {
+        clearTimeout(tipTimer);
+        el.hoverTip.classList.remove("visible");
+      }
+      el.settingsOverlay.querySelectorAll(".setting-label[data-tip]").forEach((lbl) => {
+        lbl.addEventListener("mouseenter", () => queueSettingTip(lbl));
+        lbl.addEventListener("mouseleave", () => { clearTimeout(tipTimer); tipTimer = setTimeout(hideSettingTip, 80); });
+        lbl.addEventListener("focus", () => { if (lbl.matches(":focus-visible")) showSettingTip(lbl); });
+        lbl.addEventListener("blur", hideSettingTip);
+      });
+      el.settingsOverlay.querySelector(".overlay-scroll").addEventListener("scroll", hideSettingTip);
+
+      // Settings
+      function toggleSourceInSettings(key) {
+        const other = key === "bilibili" ? "youtube" : "bilibili";
+        if (state.sources[key] && !state.sources[other]) {
+          showToast("至少需要保留一个音乐来源");
+          return;
+        }
+        state.sources[key] = !state.sources[key];
+        persist();
+        render();
+      }
+      el.swBili.addEventListener("click", () => toggleSourceInSettings("bilibili"));
+      el.swYt.addEventListener("click", () => toggleSourceInSettings("youtube"));
+      el.btnEndLoop.addEventListener("click", () => { state.endBehavior = "loop"; persist(); render(); });
+      el.btnEndPause.addEventListener("click", () => { state.endBehavior = "pause"; persist(); render(); });
+      el.btnSetFavLoop.addEventListener("click", () => { state.favPlayMode = "loop"; persist(); render(); });
+      el.btnSetFavSeq.addEventListener("click", () => { state.favPlayMode = "sequential"; persist(); render(); });
+
+      function setSleepMinutes(mins) {
+        const sec = Math.max(0, Math.round(mins * 60));
+        state.sleepTotalSec = sec;
+        state.sleepRemainingSec = sec;
+        el.timerPresets.querySelectorAll(".timer-chip-sm").forEach((btn) => {
+          btn.classList.toggle("active", sec > 0 && Number(btn.getAttribute("data-min")) === mins);
+        });
+        render();
+        showToast(sec > 0 ? `已设定 ${mins} 分钟后定时停止` : "已取消定时");
+      }
+
+      el.timerPresets.addEventListener("click", (e) => {
+        const btn = e.target.closest(".timer-chip-sm");
+        if (!btn) return;
+        const mins = Number(btn.getAttribute("data-min"));
+        el.customMinInput.value = String(mins);
+        setSleepMinutes(mins);
+      });
+
+      el.timerForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const val = parseInt(el.customMinInput.value, 10);
+        if (!Number.isFinite(val) || val < 1 || val > 360) {
+          showToast("请输入 1 到 360 之间的分钟数");
+          return;
+        }
+        setSleepMinutes(val);
+      });
+
+      el.btnCancelTimer.addEventListener("click", () => {
+        el.customMinInput.value = "";
+        setSleepMinutes(0);
+      });
+
+      el.swShowCover.addEventListener("click", () => {
+        state.showCover = !state.showCover;
+        persist();
+        render();
+        showToast(state.showCover ? "已开启视频封面" : "已切换为黑胶唱片模式");
+      });
+      el.btnThemeDark.addEventListener("click", () => { state.theme = "dark"; persist(); render(); });
+      el.btnThemeLight.addEventListener("click", () => { state.theme = "light"; persist(); render(); });
+
+      $("btnOpenOnboardFromSet").addEventListener("click", () => {
+        closeOverlay(el.settingsOverlay);
+        openOverlay(el.onboardingOverlay);
+      });
+
+      $("btnToggleTheme").addEventListener("click", () => {
+        state.theme = state.theme === "dark" ? "light" : "dark";
+        persist();
+        render();
+      });
+
+      $("btnReplayOnboard").addEventListener("click", () => {
+        [el.searchOverlay, el.videoInfoOverlay, el.favsOverlay, el.timerOverlay, el.settingsOverlay, el.aboutOverlay].forEach((o) =>
+          closeOverlay(o)
+        );
+        openOverlay(el.onboardingOverlay);
+      });
+
+      // Seek bar
+      function seekFromClientX(clientX) {
+        const rect = el.progressTrack.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+        seekTo(ratio * currentTrack().dur);
+      }
+      function seekTo(sec) {
+        state.position = Math.min(currentTrack().dur, Math.max(0, sec));
+        renderTick();
+      }
+      // 方向键 5 秒一步
+      el.progressTrack.addEventListener("keydown", (e) => {
+        const step = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5 }[e.key];
+        if (step) seekTo(state.position + step);
+        else if (e.key === "Home") seekTo(0);
+        else if (e.key === "End") seekTo(currentTrack().dur - 1);
+        else return;
+        e.preventDefault();
+      });
+      let draggingSeek = false;
+      el.progressTrack.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        draggingSeek = true;
+        el.progressTrack.classList.add("dragging");
+        el.progressTrack.setPointerCapture(e.pointerId);
+        seekFromClientX(e.clientX);
+      });
+      el.progressTrack.addEventListener("pointermove", (e) => {
+        if (draggingSeek) seekFromClientX(e.clientX);
+      });
+      el.progressTrack.addEventListener("lostpointercapture", () => {
+        draggingSeek = false;
+        el.progressTrack.classList.remove("dragging");
+      });
+
+      // Vertical volume slider & mute
+      function setVolumeFromClientY(clientY) {
+        const rect = el.volTrack.getBoundingClientRect();
+        const ratio = Math.min(1, Math.max(0, (rect.bottom - clientY) / rect.height));
+        setVolume(ratio * 100);
+      }
+      function setVolume(next) {
+        state.volume = Math.round(Math.min(100, Math.max(0, next)));
+        state.muted = state.volume === 0;
+        if (state.volume > 0) state.prevVolume = state.volume;
+        persist();
+        render();
+      }
+      el.volTrack.addEventListener("keydown", (e) => {
+        const now = state.muted ? 0 : state.volume;
+        const step = { ArrowRight: 5, ArrowUp: 5, ArrowLeft: -5, ArrowDown: -5 }[e.key];
+        if (step) setVolume(now + step);
+        else if (e.key === "Home") setVolume(0);
+        else if (e.key === "End") setVolume(100);
+        else return;
+        e.preventDefault();
+      });
+      let draggingVol = false;
+      el.volTrack.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        draggingVol = true;
+        el.volTrack.classList.add("dragging");
+        el.volAnchor.classList.add("vol-open");
+        el.volTrack.setPointerCapture(e.pointerId);
+        setVolumeFromClientY(e.clientY);
+      });
+      el.volTrack.addEventListener("pointermove", (e) => {
+        if (draggingVol) setVolumeFromClientY(e.clientY);
+      });
+      el.volTrack.addEventListener("lostpointercapture", () => {
+        draggingVol = false;
+        el.volTrack.classList.remove("dragging");
+        el.volAnchor.classList.remove("vol-open");
+      });
+      el.volAnchor.addEventListener("wheel", (e) => {
+        e.preventDefault();
+        setVolume((state.muted ? 0 : state.volume) + (e.deltaY < 0 ? 5 : -5));
+      }, { passive: false });
+
+      el.btnMute.addEventListener("click", () => {
+        if (state.muted || state.volume === 0) {
+          state.muted = false;
+          state.volume = state.prevVolume > 0 ? state.prevVolume : 75;
+          showToast(`已取消静音 (${state.volume}%)`);
+        } else {
+          state.prevVolume = state.volume;
+          state.muted = true;
+          showToast("已静音");
+        }
+        persist();
+        render();
+      });
+
+      // 1s tick
+      setInterval(() => {
+        if (state.sleepRemainingSec > 0) {
+          state.sleepRemainingSec -= 1;
+          if (state.sleepRemainingSec === 0) {
+            state.sleepTotalSec = 0;
+            state.playing = false;
+            el.timerPresets.querySelectorAll(".timer-chip-sm").forEach((btn) => btn.classList.remove("active"));
+            showToast("定时时间到，已自动停止");
+            render();
+            return;
+          }
+        }
+        if (state.playing && !draggingSeek) {
+          state.position += 1;
+          if (state.position >= currentTrack().dur) {
+            nextTrack(true);
+            return;
+          }
+        }
+        renderTick();
+      }, 1000);
+
+      // Audio visualizer
+      // 按时间走，不按帧数走（高刷新率的屏幕上不会变快）；一秒画 30 到 40 次，看着已经连贯。
+      // 暂停并落平以后、被面板盖住时、窗口不可见时都停下，不占用处理器。
+      const ctx = el.vizCanvas.getContext("2d");
+      const BAR_COUNT = 60;
+      const BAR_W = 2.5;
+      const barHeights = new Float32Array(BAR_COUNT).fill(2.5);
+      let phase = 0;
+
+      function vizPaint(cssW) {
+        const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
+        const g = ctx.createLinearGradient(0, 0, cssW, 0);
+        g.addColorStop(0, accent + "24");
+        g.addColorStop(0.28, accent + "e0");
+        g.addColorStop(0.72, accent + "e0");
+        g.addColorStop(1, accent + "24");
+        return g;
+      }
+
+      function drawVisualizer(now) {
+        viz.frame = 0;
+        if (document.hidden || topOverlay()) return;
+        const still = calmMotion.matches;
+        const dt = viz.last ? Math.min(0.05, (now - viz.last) / 1000) : 0.016;
+        viz.last = now;
+
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const cssW = el.vizCanvas.clientWidth || 356;
+        const cssH = el.vizCanvas.clientHeight || 48;
+        const w = Math.round(cssW * dpr);
+        const h = Math.round(cssH * dpr);
+        if (el.vizCanvas.width !== w || el.vizCanvas.height !== h) {
+          el.vizCanvas.width = w;
+          el.vizCanvas.height = h;
+          viz.paint = null;
+        }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, cssW, cssH);
+        if (!viz.paint) viz.paint = vizPaint(cssW);
+
+        if (state.playing) phase += dt * 4.6;
+        const ease = still ? 1 : 1 - Math.exp(-dt * 13);
+        const gap = (cssW - BAR_W * BAR_COUNT) / (BAR_COUNT - 1);
+        viz.level += ((state.playing ? 1 : 0.4) - viz.level) * ease;
+        let moving = state.playing ? 1 : Math.abs(0.4 - viz.level);
+
+        ctx.beginPath();
+        for (let i = 0; i < BAR_COUNT; i++) {
+          const u = (i / (BAR_COUNT - 1)) * 29;
+          const norm = Math.sin((i / (BAR_COUNT - 1)) * Math.PI);
+          let target = BAR_W;
+          if (state.playing) {
+            const wave =
+              Math.sin(phase * 1.4 + u * 0.45) * 0.42 +
+              Math.cos(phase * 2.1 - u * 0.95) * 0.34 +
+              Math.sin(phase * 0.7 + u * 1.9) * 0.24;
+            target = BAR_W + 1.5 + Math.abs(wave) * 42 * (0.22 + norm * 0.78);
+          }
+          barHeights[i] += (target - barHeights[i]) * ease;
+          moving = Math.max(moving, state.playing ? 1 : Math.abs(target - barHeights[i]));
+          const bh = Math.min(cssH, barHeights[i]);
+          ctx.roundRect(i * (BAR_W + gap), (cssH - bh) / 2, BAR_W, bh, BAR_W / 2);
+        }
+        ctx.globalAlpha = viz.level;
+        ctx.fillStyle = viz.paint;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        if (moving > 0.02 && !still) {
+          viz.frame = setTimeout(() => { viz.frame = requestAnimationFrame(drawVisualizer); }, 20);
+        }
+      }
+
+      function wakeVisualizer() {
+        if (viz.frame) return;
+        viz.last = 0;
+        viz.frame = requestAnimationFrame(drawVisualizer);
+      }
+
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) wakeVisualizer(); });
+      window.addEventListener("resize", wakeVisualizer);
+      calmMotion.addEventListener("change", wakeVisualizer);
+
+      render();
+    })();
+  </script>
+</body>
+</html>
