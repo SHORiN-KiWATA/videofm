@@ -3514,7 +3514,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "videofm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ksni",
  "libc",
@@ -3531,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3539,7 +3539,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-daemon"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fastrand",
  "serde",
@@ -3552,7 +3552,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-gui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpui",
  "cpui-desktop",
@@ -3567,7 +3567,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-ipc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-player"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "futures",
@@ -3589,7 +3589,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-source"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "regex",
  "serde_json",
@@ -3599,7 +3599,7 @@ dependencies = [
 
 [[package]]
 name = "videofm-video"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "videofm-core",

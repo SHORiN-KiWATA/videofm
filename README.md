@@ -1,10 +1,22 @@
-<img src="assets/icons/128.png" width="96" alt="">
+<div align="center">
 
-# 听视频不啦（videofm）
+<img src="assets/icons/256.png" width="128" alt="logo">
 
-Bilibili 和 YouTube 音频播放器。可以按关键词随机播放音乐，也可以搜索后挑选小说、解说等视频只听声音。
+# 听视频不啦
+
+videofm
+
+<img src="assets/preview.png" width="720" alt="主界面和搜索结果">
+
+</div>
+
+使用 [CPUI](https://github.com/DEEIX-AI/cpui) 编写的简洁美观的软件，秒开极速。以类似 FM 的形式收听 Bilibili、YouTube 等视频平台的音乐视频，也可以用来听解说、听实况。
+
+如果安装了 mpv，还支持用 mpv 播放视频，Bilibili 视频支持弹幕显示。
 
 ## 安装
+
+目前支持 x86_64 Linux。
 
 Arch Linux：
 
@@ -12,44 +24,32 @@ Arch Linux：
 paru -S videofm-bin
 ```
 
-从源码安装到当前用户的目录，需要 Rust、C++ 编译器和 ALSA：
+其他发行版可以从 [Releases](https://github.com/SHORiN-KiWATA/videofm/releases/latest) 下载，需要 glibc 2.43 或更新版本，低于这个版本请从源码编译。
+
+可选依赖：
+
+- `yt-dlp`：搜索和播放 YouTube
+- `mpv`：看视频
+- `ffmpeg`：下载视频
+
+安装后从应用菜单打开“听视频不啦”，或执行 `videofm gui`。命令行用法见 `videofm help`。
+
+## 从源码编译
+
+需要 Rust、C++ 编译器、pkg-config 和 ALSA 开发文件。
 
 ```sh
+git clone https://github.com/SHORiN-KiWATA/videofm.git
+cd videofm
 ./install.sh
 ```
 
-可选依赖：`yt-dlp`（YouTube）、`mpv`（看视频）、`ffmpeg`（下载视频）。
+会安装到 `~/.local`，请确认 `~/.local/bin` 在 `PATH` 里。
 
-## 使用
+## 赞助
 
-- 打开界面：`videofm gui`；命令行用法：`videofm help`；给 AI Agent 的说明：`videofm guide`
-- 登录 Bilibili（可选）：在引导页或设置中扫码，或执行 `videofm login`
-- 关掉窗口后继续在托盘里运行：左键打开窗口，中键播放或暂停，右键菜单里可以退出。`videofm quit` 也能退出
-- 播放进度和播放列表会保存，下次打开时从原处继续
-
-## 结构
-
-| 目录 | 内容 |
-|---|---|
-| `crates/videofm-core` | 数据类型和通信协议 |
-| `crates/videofm-source` | Bilibili、YouTube 搜索和取音频地址 |
-| `crates/videofm-player` | 下载、解码、声音输出和实时频谱 |
-| `crates/videofm-video` | 用 mpv 看视频，把弹幕排成字幕 |
-| `crates/videofm-daemon` | 播放规则、收藏、历史、登录、定时 |
-| `crates/videofm-ipc` | 前端和后台的本机连接 |
-| `crates/videofm-gui` | CPUI 界面 |
-| `crates/videofm` | 命令行和后台进程 |
-
-目前支持 Linux。`ybfm-prototype.html` 是界面定稿原型。
-
-测试：`cargo test --workspace`。
-
-打发布包：`scripts/package.sh`。
-
-## 说明
-
-本项目与 Bilibili、YouTube 无关，使用时请遵守两个网站的服务条款。登录信息只保存在本机。
+我用业余时间自费开发了这个项目，如果觉得不错的话可以到[赞助页](https://github.com/SHORiN-KiWATA/.github/blob/main/SPONSOR.md)赞助一手，你的支持会让它持续更新下去。
 
 ## 许可证
 
-[MIT](LICENSE)。编译好的程序还包含其他开源库，包括 MPL-2.0 的 Symphonia 和采用 FDK-AAC 许可证的 AAC 解码器，许可证全文见发布包里的 `THIRD-PARTY-LICENSES.txt`。
+[MIT](LICENSE)。发布包里包含的第三方库使用各自的许可证，见包内的 `THIRD-PARTY-LICENSES.txt`。
