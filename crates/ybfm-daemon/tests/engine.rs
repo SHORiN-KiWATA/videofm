@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ybfm_core::protocol::{Mode, Playback, Push, Request, Response, Status, TrackId};
 use ybfm_core::{EndBehavior, FavMode, Source, Track};
 use ybfm_daemon::{Backend, Engine, Handle, Store};
-use ybfm_source::{Error, Stream};
+use ybfm_source::{Error, Hit, Stream};
 
 /// 生成一段 440 Hz 的 WAV，返回路径。
 fn tone(millis: u32) -> String {
@@ -46,7 +46,7 @@ struct Fake {
 }
 
 impl Backend for Fake {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
         self.searches.fetch_add(1, Ordering::Relaxed);
         match query {
             "断网" => return Err(Error("连不上".into())),
@@ -62,7 +62,12 @@ impl Backend for Fake {
             url: String::new(),
             cover_url: String::new(),
         };
-        Ok((0..6).map(track).collect())
+        Ok((0..6)
+            .map(|i| Hit {
+                track: track(i),
+                plays: 0,
+            })
+            .collect())
     }
 
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {

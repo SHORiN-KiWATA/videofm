@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ybfm_core::protocol::{Details, Mode, Playback, Push, Request, Response, Status, TrackId};
 use ybfm_core::{EndBehavior, FavMode, Favorite, Settings, Source, Track};
 use ybfm_player::{Entry, Event, Player};
-use ybfm_source::{Error, MAX_PAGE, Sources, Stream};
+use ybfm_source::{Error, Hit, MAX_PAGE, Sources, Stream};
 
 use crate::Store;
 use crate::fm::{Pool, RECOMMEND, search_words};
@@ -27,12 +27,12 @@ const RESTART_AFTER: f64 = 4.0;
 
 /// 搜索和取得直链的一方。测试时换成假的。
 pub trait Backend: Send + Sync + 'static {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error>;
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error>;
     fn resolve(&self, track: &Track) -> Result<Stream, Error>;
 }
 
 impl Backend for Sources {
-    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
         Sources::search(self, source, query, page)
     }
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
@@ -49,7 +49,7 @@ enum Message {
     Player(u64, Event),
     Found {
         search: u64,
-        result: Result<Vec<Track>, Error>,
+        result: Result<Vec<Hit>, Error>,
     },
     Resolved {
         track: Track,
@@ -117,6 +117,8 @@ pub struct Engine {
     pool: Pool,
     search: u64,
     searching: usize,
+    /// 这个关键词搜到第几页了。
+    page: u32,
     found_any: bool,
     /// 搜到之后马上播放，而不是留着备用。
     want_next: bool,
@@ -169,6 +171,7 @@ impl Engine {
             pool: Pool::default(),
             search: 0,
             searching: 0,
+            page: 0,
             found_any: false,
             want_next: false,
             upcoming: None,
@@ -303,6 +306,7 @@ impl Engine {
             query: query.to_owned(),
         };
         self.pool = Pool::default();
+        self.page = 0;
         self.upcoming = None;
         self.failures = 0;
         self.error = None;
@@ -317,6 +321,14 @@ impl Engine {
             return;
         };
         let words = search_words(query).to_owned();
+        // 先放最相关的，放完再往后翻
+        self.page = self.page % MAX_PAGE + 1;
+        // 推荐每次换一个词，不用翻得很深
+        let page = if query == RECOMMEND {
+            fastrand::u32(1..=2)
+        } else {
+            self.page
+        };
         self.search += 1;
         self.found_any = false;
         let sources = self.enabled_sources();
@@ -325,7 +337,6 @@ impl Engine {
             let (backend, outbox) = (self.backend.clone(), self.outbox.clone());
             let (words, search) = (words.clone(), self.search);
             thread::spawn(move || {
-                let page = fastrand::u32(1..=MAX_PAGE);
                 let mut result = backend.search(source, &words, page);
                 // 冷门的词没有那么多页
                 if page > 1 && matches!(&result, Ok(list) if list.is_empty()) {
@@ -346,7 +357,7 @@ impl Engine {
         .collect()
     }
 
-    fn found(&mut self, result: Result<Vec<Track>, Error>) {
+    fn found(&mut self, result: Result<Vec<Hit>, Error>) {
         self.searching -= 1;
         match result {
             Ok(list) => {

@@ -1,7 +1,7 @@
 //! 后台：决定放什么，保存收藏和设置。
 
 mod engine;
-mod fm;
+pub mod fm;
 mod store;
 
 pub use engine::{Backend, Engine, Handle};

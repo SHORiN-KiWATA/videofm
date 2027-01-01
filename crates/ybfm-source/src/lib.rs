@@ -7,8 +7,16 @@ use std::fmt;
 
 use ybfm_core::{Source, Track};
 
-/// 每个关键词最多翻到第几页，随机电台在这些页里挑。
+/// 每个关键词最多翻到第几页。越往后越不相关。
 pub const MAX_PAGE: u32 = 5;
+
+/// 搜到的一首歌。
+#[derive(Debug, Clone)]
+pub struct Hit {
+    pub track: Track,
+    /// 播放量，不知道时为 0。
+    pub plays: u64,
+}
 
 #[derive(Debug, Clone)]
 pub struct Stream {
@@ -36,7 +44,7 @@ pub struct Sources {
 
 impl Sources {
     /// 搜索第 `page` 页（从 1 开始）。页数超出时返回空列表。
-    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Track>, Error> {
+    pub fn search(&self, source: Source, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
         match source {
             Source::Bilibili => self.bilibili.search(query, page),
             Source::Youtube => youtube::search(query, page),

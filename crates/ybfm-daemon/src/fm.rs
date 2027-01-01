@@ -3,6 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use ybfm_core::{Track, protocol::TrackId};
+use ybfm_source::Hit;
 
 pub const RECOMMEND: &str = "推荐";
 
@@ -21,6 +22,8 @@ const SEEDS: [&str; 8] = [
 /// 超过这个时长多半是合集，有足够单曲时就不选。
 const LONG: u32 = 12 * 60;
 const ENOUGH: usize = 5;
+/// 去掉冷门的时候至少留这么多。
+const KEEP: usize = 8;
 
 #[derive(Default)]
 pub struct Pool {
@@ -30,15 +33,21 @@ pub struct Pool {
 }
 
 impl Pool {
-    pub fn add(&mut self, found: Vec<Track>) {
-        let mut fresh: Vec<Track> = found
+    /// 加入一个网站的一批结果，只留播放量较高的一半。
+    pub fn add(&mut self, found: Vec<Hit>) {
+        let mut fresh: Vec<Hit> = found
             .into_iter()
-            .filter(|t| self.seen.insert(TrackId::from(t)))
+            .filter(|t| self.seen.insert(TrackId::from(&t.track)))
             .collect();
-        if fresh.iter().filter(|t| t.duration <= LONG).count() >= ENOUGH {
-            fresh.retain(|t| t.duration <= LONG);
+        if fresh.iter().filter(|t| t.track.duration <= LONG).count() >= ENOUGH {
+            fresh.retain(|t| t.track.duration <= LONG);
         }
-        self.waiting.extend(fresh);
+        fresh.sort_by_key(|t| std::cmp::Reverse(t.plays));
+        fresh.truncate(fresh.len().div_ceil(2).max(KEEP));
+        // 比热门的低两个数量级，多半是碰巧对上了词
+        let least = fresh.get(KEEP - 1).map_or(0, |t| t.plays / 100);
+        fresh.retain(|t| t.plays >= least);
+        self.waiting.extend(fresh.into_iter().map(|t| t.track));
         fastrand::shuffle(self.waiting.make_contiguous());
     }
 
@@ -73,8 +82,8 @@ mod tests {
     use super::*;
     use ybfm_core::Source;
 
-    fn track(id: u32, duration: u32) -> Track {
-        Track {
+    fn track(id: u32, duration: u32) -> Hit {
+        let track = Track {
             id: id.to_string(),
             source: Source::Bilibili,
             title: String::new(),
@@ -82,6 +91,10 @@ mod tests {
             duration,
             url: String::new(),
             cover_url: String::new(),
+        };
+        Hit {
+            track,
+            plays: id.into(),
         }
     }
 
@@ -106,5 +119,27 @@ mod tests {
         let mut pool = Pool::default();
         pool.add(vec![track(1, 9000), track(2, 200)]);
         assert!(pool.take().is_some() && pool.take().is_some() && pool.is_empty());
+    }
+
+    #[test]
+    fn drops_the_least_played() {
+        let mut pool = Pool::default();
+        pool.add((0..40).map(|i| track(i, 200)).collect());
+        let ids: Vec<u32> = std::iter::from_fn(|| pool.take())
+            .map(|t| t.id.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 20);
+        assert!(ids.iter().all(|id| *id >= 20));
+    }
+
+    #[test]
+    fn drops_what_hardly_anyone_played() {
+        let mut pool = Pool::default();
+        let mut found: Vec<Hit> = (0..40).map(|i| track(i, 200)).collect();
+        for hit in &mut found[..10] {
+            hit.plays = 1_000_000;
+        }
+        pool.add(found);
+        assert_eq!(std::iter::from_fn(|| pool.take()).count(), 10);
     }
 }

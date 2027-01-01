@@ -1,11 +1,12 @@
 use std::sync::Mutex;
+use std::thread;
 use std::time::Duration;
 
 use serde_json::Value;
 use ureq::Agent;
 use ybfm_core::{Source, Track};
 
-use crate::{Error, Stream};
+use crate::{Error, Hit, Stream};
 
 const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const REFERER: &str = "https://www.bilibili.com/";
@@ -71,8 +72,38 @@ impl Bilibili {
         }
     }
 
-    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Track>, Error> {
-        let data = self.get(
+    /// 以相关度为主，再补上同样对得上关键词的热门视频。
+    pub fn search(&self, query: &str, page: u32) -> Result<Vec<Hit>, Error> {
+        // 先取好标识，免得几个线程都去等它
+        self.cookie()?;
+        let (first, second, popular) = thread::scope(|s| {
+            let second = s.spawn(|| self.search_page(query, page * 2, "totalrank"));
+            let popular = s.spawn(|| self.search_page(query, page, "click"));
+            let first = self.search_page(query, page * 2 - 1, "totalrank");
+            (first, second.join(), popular.join())
+        });
+        let mut items = first?;
+        items.extend(second.ok().and_then(Result::ok).unwrap_or_default());
+        let popular = popular.ok().and_then(Result::ok).unwrap_or_default();
+        items.extend(popular.into_iter().filter(|item| mentions(item, query)));
+        let is_talk =
+            |item: &Value| matches!(item["typename"].as_str(), Some("音乐教学" | "乐评盘点"));
+        if !items.iter().all(is_talk) {
+            items.retain(|item| !is_talk(item));
+        }
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                Some(Hit {
+                    track: parse_track(item)?,
+                    plays: item["play"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect())
+    }
+
+    fn search_page(&self, query: &str, page: u32, order: &str) -> Result<Vec<Value>, Error> {
+        let mut data = self.get(
             "/web-interface/search/type",
             // tids=3 是音乐区
             &[
@@ -80,14 +111,13 @@ impl Bilibili {
                 ("tids", "3"),
                 ("keyword", query),
                 ("page", &page.to_string()),
+                ("order", order),
             ],
         )?;
-        Ok(data["result"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(parse_track)
-            .collect())
+        Ok(match data["result"].take() {
+            Value::Array(items) => items,
+            _ => Vec::new(),
+        })
     }
 
     pub fn resolve(&self, track: &Track) -> Result<Stream, Error> {
@@ -115,6 +145,16 @@ impl Bilibili {
 
 fn bad(message: &str) -> Error {
     Error(format!("Bilibili：{message}"))
+}
+
+/// 标题或作者里有全部关键词。按热度排时，网站会给出只是沾边的视频。
+fn mentions(item: &Value, query: &str) -> bool {
+    let text = |key: &str| plain_text(item[key].as_str().unwrap_or_default());
+    let text = format!("{} {}", text("title"), text("author")).to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|word| text.contains(word))
 }
 
 /// 有无损就用无损，否则用码率最高的。
@@ -196,6 +236,15 @@ mod tests {
         assert_eq!(plain_text("1 < 2 <em"), "1 < 2 <em");
         assert_eq!(plain_text("&amp;lt;"), "&lt;");
         assert_eq!(plain_text("Nobody&#x27;s"), "Nobody's");
+    }
+
+    #[test]
+    fn checks_keywords() {
+        let item = serde_json::json!({
+            "title": "【<em class=\"keyword\">Lofi</em>】雨夜", "author": "小明"
+        });
+        assert!(mentions(&item, "lofi 小明"));
+        assert!(!mentions(&item, "lofi 钢琴"));
     }
 
     #[test]

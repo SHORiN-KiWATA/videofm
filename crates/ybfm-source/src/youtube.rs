@@ -3,14 +3,14 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use ybfm_core::{Source, Track};
 
-use crate::{Error, Stream};
+use crate::{Error, Hit, Stream};
 
 const PAGE_SIZE: u32 = 20;
 
 /// 直链常因缺少 YouTube 的验证令牌而返回 403，HLS 不需要，所以优先用它。
 const FORMAT: &str = "bestaudio[protocol^=m3u8]/best[protocol^=m3u8][height<=480]/bestaudio/best";
 
-pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
+pub fn search(query: &str, page: u32) -> Result<Vec<Hit>, Error> {
     let end = page.max(1) * PAGE_SIZE;
     let data = run(&[
         "--flat-playlist",
@@ -23,7 +23,12 @@ pub fn search(query: &str, page: u32) -> Result<Vec<Track>, Error> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(parse_track)
+        .filter_map(|item| {
+            Some(Hit {
+                track: parse_track(item)?,
+                plays: item["view_count"].as_u64().unwrap_or(0),
+            })
+        })
         .collect())
 }
 

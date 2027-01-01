@@ -16,7 +16,9 @@ fn main() {
                         list.len(),
                         t.elapsed()
                     );
-                    let Some(track) = list.first() else { continue };
+                    let Some(track) = list.first().map(|hit| &hit.track) else {
+                        continue;
+                    };
                     println!(
                         "  {} / {} / {}\n  {}",
                         track.title,
