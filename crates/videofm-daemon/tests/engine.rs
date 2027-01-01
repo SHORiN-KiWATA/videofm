@@ -825,11 +825,12 @@ fn queue_plays_next_then_goes_back() {
     assert!(rig.ask(Request::Dequeue { track }).queue.is_empty());
     let tracks = vec![extra[4].clone(), extra[5].clone()];
     rig.ask(Request::Enqueue { tracks });
-    let track = TrackId::from(&extra[5]);
+    let track = Some(TrackId::from(&extra[5]));
     let status = rig.ask(Request::PlayQueued { track });
     assert_eq!(status.queue, [extra[4].clone()]);
     assert!(rig.playing().same(&extra[5]));
-    rig.ask(Request::Dequeue { track: None });
+    rig.ask(Request::PlayQueued { track: None });
+    assert!(rig.playing().same(&extra[4]));
     rig.ask(Request::Next);
     assert!(rig.playing().same(&list[1]), "接着原来的顺序");
 

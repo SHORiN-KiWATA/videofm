@@ -63,9 +63,9 @@ pub enum Request {
     Enqueue {
         tracks: Vec<Track>,
     },
-    /// 马上播放播放列表里的一个。
+    /// 马上播放播放列表里的一个，不指定则按播放顺序取。
     PlayQueued {
-        track: TrackId,
+        track: Option<TrackId>,
     },
     /// 移出播放列表，不指定则全部清空。
     Dequeue {

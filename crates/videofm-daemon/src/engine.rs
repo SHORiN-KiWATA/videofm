@@ -507,7 +507,10 @@ impl Engine {
             }
             Request::Enqueue { tracks } => self.enqueue(tracks),
             Request::PlayQueued { track } => {
-                let at = self.queue.iter().position(|t| TrackId::from(t) == track);
+                let at = match track {
+                    Some(track) => self.queue.iter().position(|t| TrackId::from(t) == track),
+                    None => self.next_queued(),
+                };
                 let track = self.queue.remove(at.ok_or("未找到该视频")?);
                 self.failures = 0;
                 self.start_aside(track);

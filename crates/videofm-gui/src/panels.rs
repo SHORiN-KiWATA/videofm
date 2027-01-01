@@ -3,8 +3,8 @@
 use std::fmt::Display;
 
 use cpui::{
-    Align, Color, Container, CursorIcon, Font, IconName, Key, Rect, Sizing, Tone, Ui,
-    accesskit::Role,
+    Align, Color, Container, CursorIcon, FillRule, Font, IconName, Key, Path, Rect, Sizing,
+    StrokeStyle, Tone, Ui, accesskit::Role,
 };
 use videofm_core::protocol::{Mode, Request, TrackId};
 use videofm_core::{
@@ -21,6 +21,19 @@ use crate::{Gui, IconButton, Library, MAX_CONTENT, Panel, activated, notify, sys
 enum Row {
     Group { name: String, count: usize },
     Song(Favorite),
+}
+
+/// 列表工具栏上点了什么。
+enum Tool {
+    PlayAll,
+    Order,
+    Clear,
+    Remove(Vec<TrackId>),
+}
+
+enum RowAct {
+    Play,
+    Remove,
 }
 
 impl Gui {
@@ -49,10 +62,18 @@ impl Gui {
                 if panel == Panel::Library {
                     let mut library = self.library;
                     let items = [
-                        (Library::Queue, "播放列表"),
-                        (Library::Favorites, "收藏列表"),
+                        (
+                            Library::Queue,
+                            Some(Glyph::Icon(IconName::List)),
+                            "播放列表",
+                        ),
+                        (
+                            Library::Favorites,
+                            Some(Glyph::Icon(IconName::Heart)),
+                            "收藏列表",
+                        ),
                     ];
-                    segments(ui, &self.look, "列表", &mut library, items);
+                    tabs(ui, &self.look, "列表", &mut library, 94.0, items);
                     if library != self.library {
                         self.leave_favorites();
                         self.library = library;
@@ -458,7 +479,7 @@ impl Gui {
             (_, true) => look.hover,
             _ => Color::hex(0).alpha(0.0),
         };
-        let row = ui.row().w_fill().h(52).mb(2).px(10).gap(12).rounded(10);
+        let row = track_row(ui);
         let (_, row) = row.bg(background).children_with_response(|ui| {
             song_cell(ui, &look, track, cover, disliked, |ui| {
                 ui.row().absolute().inset(0).children(|ui| {
@@ -468,9 +489,9 @@ impl Gui {
             if !hovered {
                 return;
             }
-            ui.row().gap(2).children(|ui| {
+            ui.row().children(|ui| {
                 let small =
-                    |icon, label| IconButton::new(&look, Glyph::Icon(icon), label).size(28.0, 16.0);
+                    |icon, label| IconButton::new(&look, Glyph::Icon(icon), label).size(32.0, 16.0);
                 let info = small(IconName::Info, "视频信息").show(ui, &look);
                 if activated(ui, &info) {
                     self.show_info(track.clone());
@@ -512,35 +533,40 @@ impl Gui {
     fn queue(&mut self, ui: &mut Ui<'_>) {
         let queue = self.status().queue.clone();
         if queue.is_empty() {
+            self.selecting = false;
             empty(ui, "播放列表为空", "在搜索结果中点击“加入播放列表”");
             return;
         }
-        let bar = ui.row().w_fill().h(28).px(12).mb(6).justify_between();
-        bar.children(|ui| {
-            let shuffle = self.status().settings.queue_shuffle;
-            let (icon, label) = match shuffle {
-                true => (IconName::Shuffle, "随机播放"),
-                false => (IconName::ArrowDown, "顺序播放"),
-            };
-            let button = ui.button(label).small().icon(icon);
-            if button.tooltip("切换播放顺序").clicked() {
-                self.change_settings(ui, |s| s.queue_shuffle = !shuffle);
+        let shuffle = self.status().settings.queue_shuffle;
+        let order = match shuffle {
+            true => (IconName::Shuffle, "随机播放"),
+            false => (IconName::ArrowDown, "顺序播放"),
+        };
+        let ids: Vec<_> = queue.iter().map(TrackId::from).collect();
+        match self.library_toolbar(ui, &ids, order, "移出所选视频") {
+            Some(Tool::PlayAll) => {
+                self.send(Request::PlayQueued { track: None });
+                self.close_all();
             }
-            if ui.button("清空").ghost().small().clicked() {
-                self.send(Request::Dequeue { track: None });
+            Some(Tool::Order) => self.change_settings(ui, |s| s.queue_shuffle = !shuffle),
+            Some(Tool::Clear) => self.send(Request::Dequeue { track: None }),
+            Some(Tool::Remove(tracks)) => {
+                for track in tracks {
+                    self.send(Request::Dequeue { track: Some(track) });
+                }
             }
-        });
+            None => {}
+        }
         let list = ui.list(queue.len()).estimated_row_height(54).fill();
         let list = list.row_key(|i| TrackId::from(&queue[i]));
         list.show(|ui, i| {
-            let track = TrackId::from(&queue[i]);
-            let remove = (IconName::Close, "移出播放列表");
-            match self.plain_row(ui, &queue[i], remove, true) {
-                Some(true) => {
+            let track = Some(TrackId::from(&queue[i]));
+            match self.library_row(ui, &queue[i], false, "移出播放列表") {
+                Some(RowAct::Play) => {
                     self.send(Request::PlayQueued { track });
                     self.close_all();
                 }
-                Some(false) => self.send(Request::Dequeue { track: Some(track) }),
+                Some(RowAct::Remove) => self.send(Request::Dequeue { track }),
                 None => {}
             }
         });
@@ -561,56 +587,57 @@ impl Gui {
         let list = list.row_key(|i| TrackId::from(&tracks[i]));
         list.show(|ui, i| {
             let undo = (IconName::Undo, "取消不感兴趣");
-            if self.plain_row(ui, &tracks[i], undo, false) == Some(false) {
+            if self.plain_row(ui, &tracks[i], undo) {
                 let track = tracks[i].clone();
                 self.send(Request::SetDisliked { track, on: false });
             }
         });
     }
 
-    /// 只有一个按钮的一行。点按钮返回 `Some(false)`，点其他地方返回 `Some(true)`。
+    /// 只有一个按钮的一行，返回有没有点它。
     fn plain_row(
         &mut self,
         ui: &mut Ui<'_>,
         track: &Track,
         (icon, label): (IconName, &str),
-        clickable: bool,
-    ) -> Option<bool> {
+    ) -> bool {
         let look = self.look;
         let cover = self.covers().get(track, Size::Thumb, false);
-        let row = ui.row().w_fill().h(52).mb(2).px(10).gap(12).rounded(10);
-        let row = match clickable {
-            true => row.hover(|s| s.bg(look.hover)),
-            false => row,
-        };
-        let (pressed, row) = row.children_with_response(|ui| {
+        track_row(ui).children(|ui| {
             song_cell(ui, &look, track, cover, false, |_| {});
-            let button = IconButton::new(&look, Glyph::Icon(icon), label).size(28.0, 16.0);
+            let button = IconButton::new(&look, Glyph::Icon(icon), label).size(32.0, 16.0);
             let button = button.show(ui, &look);
             activated(ui, &button)
-        });
-        if pressed {
-            return Some(false);
-        }
-        if clickable && row.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        (clickable && row.clicked()).then_some(true)
+        })
     }
 
     // ---- 收藏列表 ----
 
     fn favorites(&mut self, ui: &mut Ui<'_>) {
         if self.status().favorites.is_empty() {
-            ui.column().fill().pb(60).center().gap(4).children(|ui| {
-                ui.text("暂无收藏").font_medium();
-                ui.text("收藏的歌曲会按搜索关键词自动分组")
-                    .text_size(12)
-                    .muted();
-            });
+            self.selecting = false;
+            empty(ui, "暂无收藏", "收藏的视频会按搜索关键词自动分组");
             return;
         }
-        self.favorites_toolbar(ui);
+        let looping = self.status().settings.fav_mode == FavMode::Loop;
+        let order = match looping {
+            true => (IconName::Repeat, "列表循环"),
+            false => (IconName::ArrowDown, "顺序播放"),
+        };
+        let all = self.status().favorites.iter();
+        let ids: Vec<_> = all.map(|f| TrackId::from(&f.track)).collect();
+        match self.library_toolbar(ui, &ids, order, "取消收藏所选视频") {
+            Some(Tool::PlayAll) => self.play_favorites(None, None),
+            Some(Tool::Order) => {
+                let mode = match looping {
+                    true => FavMode::Sequential,
+                    false => FavMode::Loop,
+                };
+                self.change_settings(ui, |s| s.fav_mode = mode);
+            }
+            Some(Tool::Remove(tracks)) => self.send(Request::RemoveFavorites { tracks }),
+            Some(Tool::Clear) | None => {}
+        }
         let mut rows: Vec<Row> = Vec::new();
         let favorites = self.status().favorites.clone();
         for (i, favorite) in favorites.iter().enumerate() {
@@ -639,80 +666,136 @@ impl Gui {
         });
     }
 
-    fn favorites_toolbar(&mut self, ui: &mut Ui<'_>) {
+    /// 播放列表和收藏列表共用的工具栏。`ids` 是列表里的全部视频。
+    fn library_toolbar(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ids: &[TrackId],
+        (icon, label): (IconName, &str),
+        remove: &str,
+    ) -> Option<Tool> {
         let look = self.look;
-        let tool = |icon, label| {
-            let mut button = IconButton::new(&look, Glyph::Icon(icon), label).size(36.0, 16.0);
-            (button.round, button.background) = (false, Some(look.fill));
-            button
-        };
-        ui.row().w_fill().px(12).mb(10).gap(8).children(|ui| {
-            if self.selecting {
-                let total = self.status().favorites.len();
-                let all = self.selected.len() == total;
+        self.selected.retain(|id| ids.contains(id));
+        let button =
+            |icon, label| IconButton::new(&look, Glyph::Icon(icon), label).size(32.0, 16.0);
+        let bar = ui.row().w_fill().h(32).px(12).mb(8).gap(8).items_center();
+        bar.children(|ui| {
+            let mut tool = None;
+            if !self.selecting {
+                let play = ui.button("播放全部").primary().icon(IconName::Play);
+                if play.clicked() {
+                    tool = Some(Tool::PlayAll);
+                }
+                let order = ui.button(label).icon(icon).tooltip("切换播放顺序");
+                if order.clicked() {
+                    tool = Some(Tool::Order);
+                }
+                ui.spacer();
+                ui.row().children(|ui| {
+                    if self.library == Library::Queue {
+                        let clear = button(IconName::Trash, "清空播放列表").show(ui, &look);
+                        if activated(ui, &clear) {
+                            tool = Some(Tool::Clear);
+                        }
+                    }
+                    let select = button(IconName::SquareCheck, "多选").show(ui, &look);
+                    if activated(ui, &select) {
+                        self.selecting = true;
+                        self.selected.clear();
+                    }
+                });
+                return tool;
+            }
+            let count = self.selected.len();
+            ui.text(format_args!("已选 {count} 个")).muted();
+            ui.spacer();
+            ui.row().children(|ui| {
+                let all = count == ids.len();
                 let label = if all { "取消全选" } else { "全选" };
-                let select = tool(IconName::SquareCheck, label).show(ui, &look);
+                let select = button(IconName::SquareCheck, label).show(ui, &look);
                 if activated(ui, &select) {
-                    let ids: Vec<_> = self
-                        .status()
-                        .favorites
-                        .iter()
-                        .map(|f| TrackId::from(&f.track))
-                        .collect();
                     self.selected.clear();
                     if !all {
-                        self.selected.extend(ids);
+                        self.selected.extend(ids.iter().cloned());
                     }
                 }
-            }
-            if self.selecting {
-                ui.text(format_args!("已选 {} 首", self.selected.len()))
-                    .muted();
-            } else {
-                if ui
-                    .button("播放全部")
-                    .primary()
-                    .icon(IconName::Play)
-                    .clicked()
-                {
-                    self.play_favorites(None, None);
-                }
-                let looping = self.status().settings.fav_mode == FavMode::Loop;
-                let (icon, label) = match looping {
-                    true => (IconName::Repeat, "列表循环"),
-                    false => (IconName::ArrowDown, "顺序播放"),
-                };
-                if ui.button(label).icon(icon).clicked() {
-                    let mode = if looping {
-                        FavMode::Sequential
-                    } else {
-                        FavMode::Loop
-                    };
-                    self.change_settings(ui, |s| s.fav_mode = mode);
-                }
-            }
-            ui.spacer();
-            if self.selecting {
-                let count = self.selected.len();
-                let mut delete = tool(IconName::Trash, "取消收藏所选歌曲").color(look.danger);
+                let mut delete = button(IconName::Trash, remove).color(look.danger);
                 delete.enabled = count > 0;
                 let delete = delete.show(ui, &look);
                 if activated(ui, &delete) && count > 0 {
-                    let tracks = self.selected.drain().collect();
                     self.selecting = false;
-                    self.send(Request::RemoveFavorites { tracks });
+                    tool = Some(Tool::Remove(self.selected.drain().collect()));
                 }
-            }
-            let (icon, label) = match self.selecting {
-                true => (IconName::Close, "退出多选"),
-                false => (IconName::SquareCheck, "多选"),
-            };
-            let select = tool(icon, label).show(ui, &look);
-            if activated(ui, &select) {
-                self.selecting = !self.selecting;
-                self.selected.clear();
+                let quit = button(IconName::Close, "退出多选").show(ui, &look);
+                if activated(ui, &quit) {
+                    self.selecting = false;
+                    self.selected.clear();
+                }
+            });
+            tool
+        })
+    }
+
+    /// 播放列表和收藏列表共用的一行。
+    fn library_row(
+        &mut self,
+        ui: &mut Ui<'_>,
+        track: &Track,
+        current: bool,
+        remove: &str,
+    ) -> Option<RowAct> {
+        let look = self.look;
+        let mut act = None;
+        let id = TrackId::from(track);
+        let keep = self.library == Library::Favorites;
+        let cover = self.covers().get(track, Size::Thumb, keep);
+        let hovered = self.hovered_row.as_ref() == Some(&id);
+        let (selecting, selected) = (self.selecting, self.selected.contains(&id));
+        let lit = if selecting { selected } else { current };
+        let background = match (lit, hovered) {
+            (true, _) => look.accent_soft,
+            (_, true) => look.hover,
+            _ => Color::hex(0).alpha(0.0),
+        };
+        let row = track_row(ui).bg(background);
+        let (_, row) = row.children_with_response(|ui| {
+            song_cell(ui, &look, track, cover, false, |_| {});
+            if selecting {
+                ui.row()
+                    .px(6)
+                    .children(|ui| picked_mark(ui, &look, selected));
+            } else if hovered {
+                ui.row().children(|ui| {
+                    let button = |icon, label| {
+                        IconButton::new(&look, Glyph::Icon(icon), label).size(32.0, 16.0)
+                    };
+                    let info = button(IconName::Info, "视频信息").show(ui, &look);
+                    if activated(ui, &info) {
+                        self.show_info(track.clone());
+                    }
+                    let mut remove = button(IconName::Close, remove);
+                    remove.lit = look.danger;
+                    let remove = remove.show(ui, &look);
+                    if activated(ui, &remove) {
+                        act = Some(RowAct::Remove);
+                    }
+                });
             }
         });
+        if row.hovered() != hovered {
+            self.hovered_row = row.hovered().then(|| id.clone());
+            ui.request_repaint();
+        }
+        if row.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if row.secondary_clicked() || (row.clicked() && selecting) {
+            self.selecting = true;
+            self.toggle_selected(&id);
+        } else if row.clicked() {
+            act = Some(RowAct::Play);
+        }
+        act
     }
 
     fn group_row(&mut self, ui: &mut Ui<'_>, name: &str, count: usize) {
@@ -722,7 +805,7 @@ impl Gui {
             .row()
             .w_fill()
             .h(32)
-            .px(6)
+            .px(12)
             .gap(6)
             .rounded(10)
             .hover(|s| s.bg(look.hover));
@@ -744,7 +827,7 @@ impl Gui {
             label.truncate();
             ui.text(count).text_size(12).muted().tabular_nums(true);
             ui.spacer();
-            let small = |glyph, label| IconButton::new(&look, glyph, label).size(28.0, 14.0);
+            let small = |glyph, label| IconButton::new(&look, glyph, label).size(32.0, 14.0);
             let play = small(Glyph::Play, "播放分组").show(ui, &look);
             if activated(ui, &play) {
                 self.play_favorites(Some(name.to_owned()), None);
@@ -784,75 +867,22 @@ impl Gui {
     }
 
     fn song_row(&mut self, ui: &mut Ui<'_>, favorite: &Favorite) {
-        let look = self.look;
         let track = &favorite.track;
-        let id = TrackId::from(track);
         let status = self.status();
         let current = matches!(status.mode, Mode::Favorites { .. })
             && status.track.as_ref().is_some_and(|t| t.same(track));
-        let cover = self.covers().get(track, Size::Thumb, true);
-        let hovered = self.hovered_row.as_ref() == Some(&id);
-        let mut background = Color::hex(0).alpha(0.0);
-        if current {
-            background = look.accent_soft;
-        } else if hovered {
-            background = look.hover;
-        }
-        let row = ui
-            .row()
-            .w_fill()
-            .h(52)
-            .mb(2)
-            .px(10)
-            .gap(12)
-            .rounded(10)
-            .bg(background);
-        let (_, row) = row.children_with_response(|ui| {
-            if self.selecting {
-                let mut on = self.selected.contains(&id);
-                if ui.checkbox(&mut on, "").aria_label(&track.title).changed() {
-                    self.toggle_selected(&id);
-                }
+        match self.library_row(ui, track, current, "取消收藏") {
+            Some(RowAct::Play) => {
+                let group = match self.status().settings.fav_scope {
+                    FavScope::Group => Some(favorite.group.clone()),
+                    FavScope::All => None,
+                };
+                self.play_favorites(group, Some(track.into()));
             }
-            song_cell(ui, &look, track, cover, false, |_| {});
-            if hovered && !self.selecting {
-                ui.row().gap(2).children(|ui| {
-                    let small = |icon, label| {
-                        IconButton::new(&look, Glyph::Icon(icon), label).size(28.0, 16.0)
-                    };
-                    let info = small(IconName::Info, "视频信息").show(ui, &look);
-                    if activated(ui, &info) {
-                        self.show_info(track.clone());
-                    }
-                    let mut remove = small(IconName::Close, "取消收藏");
-                    remove.lit = look.danger;
-                    let remove = remove.show(ui, &look);
-                    if activated(ui, &remove) {
-                        self.send(Request::RemoveFavorites {
-                            tracks: vec![id.clone()],
-                        });
-                    }
-                });
-            }
-        });
-        if row.hovered() != hovered {
-            self.hovered_row = row.hovered().then(|| id.clone());
-            ui.request_repaint();
-        }
-        if row.hovered() {
-            ui.set_cursor(CursorIcon::Pointer);
-        }
-        if row.secondary_clicked() {
-            self.selecting = true;
-            self.toggle_selected(&id);
-        } else if row.clicked() && self.selecting {
-            self.toggle_selected(&id);
-        } else if row.clicked() {
-            let group = match self.status().settings.fav_scope {
-                FavScope::Group => Some(favorite.group.clone()),
-                FavScope::All => None,
-            };
-            self.play_favorites(group, Some(id));
+            Some(RowAct::Remove) => self.send(Request::RemoveFavorites {
+                tracks: vec![track.into()],
+            }),
+            None => {}
         }
     }
 
@@ -1168,9 +1198,22 @@ pub(crate) fn segments<T: Copy + PartialEq, const N: usize>(
     value: &mut T,
     items: [(T, &str); N],
 ) {
-    let width = if N > 2 { 58 } else { 70 };
+    let width = if N > 2 { 58.0 } else { 70.0 };
+    let items = items.map(|(item, text)| (item, None, text));
+    tabs(ui, look, label, value, width, items);
+}
+
+/// 同 [`segments`]，文字前面可以有图标。
+fn tabs<T: Copy + PartialEq, const N: usize>(
+    ui: &mut Ui<'_>,
+    look: &Look,
+    label: &str,
+    value: &mut T,
+    width: f32,
+    items: [(T, Option<Glyph>, &str); N],
+) {
     ui.row().p(3).rounded(10).bg(look.fill).children(|ui| {
-        for (item, text) in items {
+        for (item, icon, text) in items {
             let active = *value == item;
             let canvas = ui
                 .canvas(width, 26)
@@ -1186,13 +1229,13 @@ pub(crate) fn segments<T: Copy + PartialEq, const N: usize>(
                 }
                 let lit = active || p.response().hovered();
                 let font = Font::ui(12.0);
-                let x = (w - p.measure(font, text)) / 2.0;
-                p.text(
-                    font,
-                    (x, (h - 18.0) / 2.0),
-                    text,
-                    if lit { look.ink } else { look.dim },
-                );
+                let color = if lit { look.ink } else { look.dim };
+                let lead = if icon.is_some() { 19.0 } else { 0.0 };
+                let x = (w - p.measure(font, text) - lead) / 2.0;
+                if let Some(icon) = icon {
+                    draw::glyph(p, icon, Rect::new(x, (h - 14.0) / 2.0, 14.0, 14.0), color);
+                }
+                p.text(font, (x + lead, (h - 18.0) / 2.0), text, color);
             });
             if segment.hovered() {
                 ui.set_cursor(CursorIcon::Pointer);
@@ -1275,6 +1318,30 @@ fn badge(ui: &mut Ui<'_>, source: Source) {
     let badge = ui.row().size(38, 38).center().rounded(10).bg(color);
     badge.children(|ui| {
         ui.text(name).text_size(12).font_bold().text_color(WHITE);
+    });
+}
+
+/// 各个列表里一个视频的一行。
+fn track_row<'u, 'a>(ui: &'u mut Ui<'a>) -> Container<'u, 'a> {
+    ui.row().w_fill().h(52).mb(2).px(12).gap(12).rounded(10)
+}
+
+/// 多选时行尾的方框。
+pub(crate) fn picked_mark(ui: &mut Ui<'_>, look: &Look, picked: bool) {
+    let mark = ui.canvas(20, 20).pointer_events_none();
+    mark.paint(|p| {
+        let mut shape = Path::new();
+        shape.rounded_rect(Rect::new(2.0, 2.0, 16.0, 16.0), 4.5);
+        if picked {
+            p.fill_path(&shape, FillRule::NonZero, look.accent);
+            p.icon(
+                IconName::Check,
+                Rect::new(4.0, 4.0, 12.0, 12.0),
+                look.on_accent,
+            );
+        } else {
+            p.stroke_path(&shape, StrokeStyle::new(1.5), look.dim);
+        }
     });
 }
 

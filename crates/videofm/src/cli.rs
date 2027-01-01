@@ -371,7 +371,7 @@ impl Cli {
             [] => self.list(list.iter(), "播放列表为空"),
             ["clear"] => self.act(Request::Dequeue { track: None }, |_| done("已清空")),
             ["play", number] => self.play(Request::PlayQueued {
-                track: pick(list.iter(), number)?.into(),
+                track: Some(pick(list.iter(), number)?.into()),
             }),
             ["remove", number] => {
                 let track = Some(pick(list.iter(), number)?.into());

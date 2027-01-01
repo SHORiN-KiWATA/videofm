@@ -2,16 +2,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use cpui::{
-    Align, Bitmap, Color, CursorIcon, FillRule, IconName, Path, Rect, StrokeStyle, Tone, Ui,
-};
+use cpui::{Align, Bitmap, Color, CursorIcon, IconName, Tone, Ui};
 use videofm_core::protocol::{Request, TrackId};
 use videofm_core::{Sort, Source, Track, format_time};
 
 use crate::covers::Size;
 use crate::draw::Glyph;
 use crate::look::WHITE;
-use crate::panels::segments;
+use crate::panels::{picked_mark, segments};
 use crate::save::CoverAction;
 use crate::{Gui, IconButton, activated, notify};
 
@@ -556,18 +554,7 @@ impl Gui {
                 artist.muted().w_fill().truncate();
             });
             if picking {
-                let mark = ui.canvas(20, 20).pointer_events_none();
-                mark.paint(|p| {
-                    let mut shape = Path::new();
-                    shape.rounded_rect(Rect::new(2.0, 2.0, 16.0, 16.0), 4.5);
-                    if picked {
-                        p.fill_path(&shape, FillRule::NonZero, look.accent);
-                        let tick = Rect::new(4.0, 4.0, 12.0, 12.0);
-                        p.icon(IconName::Check, tick, look.on_accent);
-                    } else {
-                        p.stroke_path(&shape, StrokeStyle::new(1.5), look.dim);
-                    }
-                });
+                picked_mark(ui, &look, picked);
             } else if hovered {
                 self.result_buttons(ui, track);
             }

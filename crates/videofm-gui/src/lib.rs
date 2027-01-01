@@ -385,10 +385,6 @@ impl Gui {
             .collect();
         if self.pruned.as_ref() != Some(&ids) {
             self.covers().prune(&status.favorites);
-            self.selected.retain(|id| ids.contains(id));
-            if ids.is_empty() {
-                self.selecting = false;
-            }
             self.pruned = Some(ids);
         }
         self.connection_error = None;
