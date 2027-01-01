@@ -15,6 +15,7 @@ use videofm_core::{
 use crate::covers::{Cover, Size};
 use crate::draw::{self, Glyph};
 use crate::look::{Look, WHITE};
+use crate::results::{Act, CLOSE_UP, SLIDE, slide_out};
 use crate::save::CoverAction;
 use crate::{Gui, IconButton, Library, MAX_CONTENT, Panel, activated, notify, system};
 
@@ -531,7 +532,7 @@ impl Gui {
     // ---- 播放列表和不感兴趣列表 ----
 
     fn queue(&mut self, ui: &mut Ui<'_>) {
-        let queue = self.status().queue.clone();
+        let (queue, _) = self.library_lists(ui);
         if queue.is_empty() {
             self.selecting = false;
             empty(ui, "播放列表为空", "在搜索结果中点击“加入播放列表”");
@@ -542,7 +543,7 @@ impl Gui {
             true => (IconName::Shuffle, "随机播放"),
             false => (IconName::ArrowDown, "顺序播放"),
         };
-        let ids: Vec<_> = queue.iter().map(TrackId::from).collect();
+        let ids: Vec<_> = self.status().queue.iter().map(TrackId::from).collect();
         match self.library_toolbar(ui, &ids, order, "移出所选视频") {
             Some(Tool::PlayAll) => {
                 self.send(Request::PlayQueued { track: None });
@@ -614,7 +615,8 @@ impl Gui {
     // ---- 收藏列表 ----
 
     fn favorites(&mut self, ui: &mut Ui<'_>) {
-        if self.status().favorites.is_empty() {
+        let (_, favorites) = self.library_lists(ui);
+        if favorites.is_empty() {
             self.selecting = false;
             empty(ui, "暂无收藏", "收藏的视频会按搜索关键词自动分组");
             return;
@@ -639,7 +641,6 @@ impl Gui {
             Some(Tool::Clear) | None => {}
         }
         let mut rows: Vec<Row> = Vec::new();
-        let favorites = self.status().favorites.clone();
         for (i, favorite) in favorites.iter().enumerate() {
             if i == 0 || favorites[i - 1].group != favorite.group {
                 let count = favorites
@@ -736,6 +737,31 @@ impl Gui {
         })
     }
 
+    /// 要画的播放列表和收藏列表。有行在滑出时还是移出之前的样子。
+    fn library_lists(&mut self, ui: &mut Ui<'_>) -> (Vec<Track>, Vec<Favorite>) {
+        let now = ui.elapsed().as_secs_f32();
+        if let Some(lists) = &self.frozen {
+            if self.sliding.values().any(|t| now - t < SLIDE + CLOSE_UP) {
+                ui.request_repaint();
+                return lists.clone();
+            }
+            self.sliding.clear();
+            self.frozen = None;
+        }
+        let status = self.status();
+        (status.queue.clone(), status.favorites.clone())
+    }
+
+    fn slide(&mut self, ui: &mut Ui<'_>, id: TrackId) {
+        if self.frozen.is_none() {
+            let status = self.status();
+            self.frozen = Some((status.queue.clone(), status.favorites.clone()));
+        }
+        self.sliding.insert(id, ui.elapsed().as_secs_f32());
+        self.hovered_row = None;
+        ui.request_repaint();
+    }
+
     /// 播放列表和收藏列表共用的一行。
     fn library_row(
         &mut self,
@@ -747,6 +773,13 @@ impl Gui {
         let look = self.look;
         let mut act = None;
         let id = TrackId::from(track);
+        if let Some(start) = self.sliding.get(&id).copied() {
+            let cover = self.covers().get(track, Size::Thumb, false);
+            slide_out(ui, start, 54.0, |ui| {
+                track_row(ui).children(|ui| song_cell(ui, &look, track, cover, false, |_| {}));
+            });
+            return None;
+        }
         let keep = self.library == Library::Favorites;
         let cover = self.covers().get(track, Size::Thumb, keep);
         let hovered = self.hovered_row.as_ref() == Some(&id);
@@ -773,15 +806,28 @@ impl Gui {
                     if activated(ui, &info) {
                         self.show_info(track.clone());
                     }
+                    // 移出这个列表用最右边的按钮，就不重复了
+                    let skip = match self.library {
+                        Library::Queue => Act::Queue,
+                        Library::Favorites => Act::Favorite,
+                    };
+                    let one = std::slice::from_ref(track);
+                    if self.track_buttons(ui, one, 32.0, Some(skip)) == Some(Act::Dislike) {
+                        self.slide(ui, id.clone());
+                    }
                     let mut remove = button(IconName::Close, remove);
                     remove.lit = look.danger;
                     let remove = remove.show(ui, &look);
                     if activated(ui, &remove) {
+                        self.slide(ui, id.clone());
                         act = Some(RowAct::Remove);
                     }
                 });
             }
         });
+        if self.sliding.contains_key(&id) {
+            return act;
+        }
         if row.hovered() != hovered {
             self.hovered_row = row.hovered().then(|| id.clone());
             ui.request_repaint();

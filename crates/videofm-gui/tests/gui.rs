@@ -462,7 +462,27 @@ fn queueing_results() {
     t.ui.move_to((song.x + 20.0, song.y + 10.0));
     t.run(200);
     t.shot("queue-hover");
+    t.click("取消收藏");
+    t.sent(&["remove_favorites", "b4"]);
+    t.fake.lock().unwrap().status.favorites.clear();
+    t.run(200);
+    t.click("收藏");
+    t.sent(&["add_favorite", "b4", "默认收藏"]);
+    t.ui.click(Role::Button, "不感兴趣");
+    t.fake.lock().unwrap().status.queue.remove(1);
+    t.run(150);
+    t.shot("queue-leaving");
+    assert!(t.has("Lemon"), "滑完才消失");
+    t.run(700);
+    assert!(!t.has("Lemon"));
+    t.sent(&["set_disliked", "b4", "\"on\":true"]);
+    let before = { status() }.played;
+    t.fake.lock().unwrap().status.queue = before;
+    t.run(200);
+    t.ui.move_to((song.x + 21.0, song.y + 10.0));
+    t.run(200);
     t.click("移出播放列表");
+    t.run(400);
     t.sent(&["dequeue", "b4"]);
     t.click("多选");
     t.ui.click_at((song.x + 20.0, song.y + 10.0));
@@ -565,7 +585,10 @@ fn favorites() {
     t.ui.move_to(middle);
     t.run(200);
     t.shot("favorites-hover");
+    t.click("加入播放列表");
+    t.sent(&["enqueue", "b4"]);
     t.click("取消收藏");
+    t.run(400);
     t.sent(&["remove_favorites", "b4"]);
     assert!(t.in_favorites(), "移出时不该开始播放");
 

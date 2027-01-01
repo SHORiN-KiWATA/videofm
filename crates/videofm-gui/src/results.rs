@@ -11,7 +11,7 @@ use crate::draw::Glyph;
 use crate::look::WHITE;
 use crate::panels::{picked_mark, segments};
 use crate::save::CoverAction;
-use crate::{Gui, IconButton, activated, notify};
+use crate::{Gui, IconButton, Panel, activated, notify};
 
 const COVER: (f32, f32) = (96.0, 54.0);
 const ROW: f32 = 66.0;
@@ -24,8 +24,8 @@ const FLIGHT: f32 = 0.5;
 /// 几个一起动时，前后错开多久。
 const STAGGER: f32 = 0.045;
 /// 标记为不感兴趣的行先向右滑出，下面的再补上来。
-const SLIDE: f32 = 0.24;
-const CLOSE_UP: f32 = 0.2;
+pub(crate) const SLIDE: f32 = 0.24;
+pub(crate) const CLOSE_UP: f32 = 0.2;
 
 #[derive(Default)]
 struct Listing {
@@ -38,8 +38,8 @@ struct Listing {
     error: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-enum Act {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Act {
     Queue,
     Favorite,
     Dislike,
@@ -116,6 +116,24 @@ impl Found {
             Err(e) => list.error = Some(e),
         }
     }
+}
+
+/// 整行向右滑出，再把高度收掉，让下面的补上来。
+pub(crate) fn slide_out<R>(
+    ui: &mut Ui<'_>,
+    start: f32,
+    height: f32,
+    row: impl FnOnce(&mut Ui<'_>) -> R,
+) {
+    let time = ui.elapsed().as_secs_f32() - start;
+    let out = (time / SLIDE).clamp(0.0, 1.0).powi(2);
+    let closed = 1.0 - (1.0 - ((time - SLIDE) / CLOSE_UP).clamp(0.0, 1.0)).powi(3);
+    let shift = out * ui.window_size().0 * 0.6;
+    let frame = ui.column().w_fill().h(height * (1.0 - closed));
+    let frame = frame.overflow_hidden().opacity(1.0 - out);
+    frame.translate(shift, 0.0).children(|ui| {
+        row(ui);
+    });
 }
 
 impl Gui {
@@ -312,7 +330,7 @@ impl Gui {
         ui.spacer();
         let picked = picked.clone();
         // 收藏后按钮会变成实心，留在多选里才看得到
-        if let Some(Act::Queue | Act::Dislike) = self.track_buttons(ui, &picked, 30.0) {
+        if let Some(Act::Queue | Act::Dislike) = self.track_buttons(ui, &picked, 30.0, None) {
             self.found.picked = None;
         }
         let quit = IconButton::new(&look, Glyph::Icon(IconName::Close), "退出多选");
@@ -331,7 +349,7 @@ impl Gui {
             if activated(ui, &info) {
                 self.show_info(track.clone());
             }
-            self.track_buttons(ui, std::slice::from_ref(track), 28.0);
+            self.track_buttons(ui, std::slice::from_ref(track), 28.0, None);
         });
     }
 
@@ -340,19 +358,15 @@ impl Gui {
         let Some(start) = self.found.leaving.get(&track.into()) else {
             return self.result_row(ui, track);
         };
-        let time = ui.elapsed().as_secs_f32() - start;
-        let out = (time / SLIDE).clamp(0.0, 1.0).powi(2);
-        let closed = 1.0 - (1.0 - ((time - SLIDE) / CLOSE_UP).clamp(0.0, 1.0)).powi(3);
-        let shift = out * ui.window_size().0 * 0.6;
-        let row = ui.column().w_fill().h((ROW + 2.0) * (1.0 - closed));
-        let row = row.overflow_hidden().opacity(1.0 - out);
-        row.translate(shift, 0.0)
-            .children(|ui| self.result_row(ui, track));
+        slide_out(ui, *start, ROW + 2.0, |ui| self.result_row(ui, track));
         None
     }
 
     /// 让封面飞向播放列表按钮，只有看得见的会飞。
     fn fly(&mut self, ui: &mut Ui<'_>, tracks: &[Track]) {
+        if self.panels.last() != Some(&Panel::Search) {
+            return;
+        }
         let now = ui.elapsed().as_secs_f32();
         let height = ui.window_size().1;
         let mut start = now;
@@ -437,8 +451,19 @@ impl Gui {
         for track in tracks.iter().rev() {
             self.send(Request::AddFavorite {
                 track: track.clone(),
-                group: self.found.query.clone(),
+                group: self.group_for(track),
             });
+        }
+    }
+
+    /// 是当前这次搜到的就用搜索的关键词分组。
+    fn group_for(&self, track: &Track) -> String {
+        let mut found = self.found.lists.values().flat_map(|l| &l.tracks);
+        // 搜索结果页正在显示时，列表暂时取了出来
+        let searching = self.panels.last() == Some(&Panel::Search);
+        match searching || found.any(|t| t.same(track)) {
+            true => self.found.query.clone(),
+            false => "默认收藏".into(),
         }
     }
 
@@ -464,8 +489,15 @@ impl Gui {
         }
     }
 
-    /// 加入播放列表、收藏、不感兴趣三个按钮，单个和多选共用。返回点了哪个。
-    fn track_buttons(&mut self, ui: &mut Ui<'_>, tracks: &[Track], size: f32) -> Option<Act> {
+    /// 加入播放列表、收藏、不感兴趣三个按钮，单个和多选、各个列表共用。`skip` 是不显示的
+    /// 那个。返回点了哪个。
+    pub(crate) fn track_buttons(
+        &mut self,
+        ui: &mut Ui<'_>,
+        tracks: &[Track],
+        size: f32,
+        skip: Option<Act>,
+    ) -> Option<Act> {
         let look = self.look;
         let status = self.status();
         let queued = !tracks.is_empty() && tracks.iter().all(|t| status.queued(t));
@@ -479,27 +511,30 @@ impl Gui {
             true => button(Glyph::Icon(IconName::Check), "移出播放列表").color(look.accent),
             false => button(Glyph::Icon(IconName::Plus), "加入播放列表"),
         };
-        let queue = queue.show(ui, &look);
+        let mut pressed = None;
+        let mut show = |act, button: IconButton<'_>| {
+            if skip != Some(act) {
+                let button = button.show(ui, &look);
+                if activated(ui, &button) {
+                    pressed = Some(act);
+                }
+            }
+        };
+        show(Act::Queue, queue);
         let heart = match favorite {
             true => button(Glyph::Heart, "取消收藏").color(look.heart),
             false => button(Glyph::Icon(IconName::Heart), "收藏"),
         };
-        let heart = heart.show(ui, &look);
-        let dislike = button(Glyph::Icon(IconName::ThumbsDown), "不感兴趣").show(ui, &look);
-        if tracks.is_empty() {
-            None
-        } else if activated(ui, &queue) {
-            self.toggle_queued(ui, tracks);
-            Some(Act::Queue)
-        } else if activated(ui, &heart) {
-            self.toggle_favorite(tracks);
-            Some(Act::Favorite)
-        } else if activated(ui, &dislike) {
-            self.dislike(ui, tracks);
-            Some(Act::Dislike)
-        } else {
-            None
+        show(Act::Favorite, heart);
+        let dislike = button(Glyph::Icon(IconName::ThumbsDown), "不感兴趣");
+        show(Act::Dislike, dislike);
+        let act = pressed.filter(|_| !tracks.is_empty())?;
+        match act {
+            Act::Queue => self.toggle_queued(ui, tracks),
+            Act::Favorite => self.toggle_favorite(tracks),
+            Act::Dislike => self.dislike(ui, tracks),
         }
+        Some(act)
     }
 
     fn result_row(&mut self, ui: &mut Ui<'_>, track: &Track) -> Option<CoverAction> {
