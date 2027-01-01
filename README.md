@@ -26,7 +26,7 @@ paru -S videofm-bin
 
 其他发行版可以从 [Releases](https://github.com/SHORiN-KiWATA/videofm/releases/latest) 下载，需要 glibc 2.43 或更新版本，低于这个版本请从源码编译。
 
-可选依赖：
+AUR 包会一并装上下面三个程序，其他方式安装时按需自行安装：
 
 - `yt-dlp`：搜索和播放 YouTube
 - `mpv`：看视频
