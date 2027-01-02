@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 use std::thread;
 
-use videofm_core::Track;
 use videofm_core::protocol::{Playback, TrackId};
+use videofm_core::{Source, Track};
 use videofm_source::{Album, Error};
 
 use super::{Engine, Message};
@@ -69,7 +69,102 @@ impl Engine {
     pub(super) fn start_video(&mut self, index: usize, at: usize) {
         self.aim(index, at, 0);
         let track = self.albums.videos(&self.queue[index].id)[at].clone();
+        self.heard(&track);
         self.start_part(track);
+    }
+
+    /// 插播播放列表里的第 `index` 个合集，从它的第 `at` 个视频 `track` 开始。
+    pub(super) fn enter(&mut self, index: usize, at: usize, track: Track) {
+        let id = self.queue[index].id.clone();
+        self.aim(index, at, track.part);
+        self.heard(&track);
+        self.start_aside(track);
+        self.refresh(&id);
+        self.running = Some(id);
+    }
+
+    /// 在合集里放到的，搜索结果后面再遇到就不重复放了。
+    fn heard(&mut self, track: &Track) {
+        let (tracks, at) = &mut self.results;
+        let mut rest = tracks.iter().skip(*at + 1);
+        if let Some(index) = rest.position(|t| t.same(track)) {
+            tracks.remove(*at + 1 + index);
+        }
+    }
+
+    /// 播放列表里含有这个视频的合集。
+    pub(super) fn album_with(&self, video: &Track) -> Option<String> {
+        let mut queue = self.queue.iter().filter(|t| t.source == video.source);
+        let entry = queue.find(|t| self.video_index(&t.id, &video.id).is_some());
+        entry.map(|t| t.id.clone())
+    }
+
+    /// 改听别的了，移出之前点开视频带进来的合集，`except` 除外。
+    pub(super) fn leave_visited(&mut self, except: Option<&str>) {
+        let visiting = |t: &Track| t.collection.as_ref().is_some_and(|c| c.visiting);
+        self.queue
+            .retain(|t| !visiting(t) || Some(t.id.as_str()) == except);
+    }
+
+    /// 正在放的 `video` 就在播放列表的合集 `id` 里，放完接着放合集里的下一个。
+    pub(super) fn join_album(&mut self, id: String, video: &Track) {
+        let index = self.queue.iter().position(|t| t.id == id);
+        let at = self.video_index(&id, &video.id);
+        if let (Some(index), Some(at)) = (index, at) {
+            let part = self.track.as_ref().map_or(0, |t| t.part);
+            self.aim(index, at, part);
+            self.refresh(&id);
+            (self.picked, self.running) = (true, Some(id));
+        }
+    }
+
+    /// 查正在放的视频属于哪个合集。不耽误播放，查到了再跟上。
+    pub(super) fn find_album(&mut self, video: &Track) {
+        if video.source != Source::Bilibili {
+            return;
+        }
+        self.gathering += 1;
+        self.opened = Some(video.into());
+        let (backend, outbox, video) = (self.backend.clone(), self.outbox.clone(), video.clone());
+        thread::spawn(move || {
+            let result = backend.album(&video);
+            let _ = outbox.send(Message::Opened((&video).into(), result));
+        });
+    }
+
+    pub(super) fn opened_album(&mut self, id: &TrackId, result: Result<Option<Album>, Error>) {
+        // 已经换到别的视频了
+        if self.opened.take_if(|opened| opened == id).is_none() {
+            return;
+        }
+        let Some(video) = self.track.clone() else {
+            return;
+        };
+        let album = match result {
+            Ok(Some(album)) => album,
+            Ok(None) => return,
+            Err(e) => {
+                self.error = Some(format!("未能查询视频所在的合集，只播放这一个：{e}"));
+                return;
+            }
+        };
+        if self.dislikes(&album.entry) || !album.videos.iter().any(|t| t.same(&video)) {
+            return;
+        }
+        let mut entry = album.entry.clone();
+        let album_id = entry.id.clone();
+        self.refreshed(album);
+        self.gather(entry.clone(), None);
+        if !self.queue.iter().any(|t| t.id == album_id) {
+            if let Some(place) = &mut entry.collection {
+                place.visiting = true;
+            }
+            self.queue.insert(0, entry);
+        }
+        self.join_album(album_id, &video);
+        if self.playback == Playback::Playing {
+            self.prepare_next();
+        }
     }
 
     /// 记下播放列表里的第 `index` 个合集放到了哪里。
@@ -89,6 +184,7 @@ impl Engine {
             let videos = self.albums.videos(&track.id);
             (place.at, place.part) = (0, 0);
             place.added.clear();
+            place.visiting = false;
             if let Some(first) = videos.first() {
                 place.video.clone_from(&first.id);
             }
@@ -310,6 +406,7 @@ impl Engine {
             place.video.clone_from(&video.id);
         }
         place.added.extend(found.iter().map(|(.., v)| v.clone()));
+        place.visiting &= place.added.is_empty();
         let current = current.is_some();
         match old {
             Some(old) => self.queue[old] = merged,

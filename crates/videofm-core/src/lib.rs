@@ -66,12 +66,15 @@ pub struct Collection {
     /// 用户是通过加入哪几个视频加进来的。整个加进来的记合集自己的编号。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<String>,
+    /// 直接播放其中一个视频时带进来的，改听别的就移出。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visiting: bool,
 }
 
 impl Collection {
     /// 显示用的说明：还没有指定从哪里放时是总数，否则是放到第几个。
     pub fn label(&self) -> String {
-        match self.at == 0 && self.added.is_empty() {
+        match self.at == 0 && self.added.is_empty() && !self.visiting {
             true => format!("{} 个视频", self.count),
             false => format!("第 {}/{} 个", (self.at + 1).min(self.count), self.count),
         }

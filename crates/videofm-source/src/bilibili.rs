@@ -488,8 +488,7 @@ fn parse_album(view: View, id: &str) -> Option<Album> {
             count: videos.len() as u32,
             at: at as u32,
             video: id.to_owned(),
-            part: 0,
-            added: Vec::new(),
+            ..Collection::default()
         }),
         duration: videos
             .iter()

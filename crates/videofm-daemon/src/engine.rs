@@ -159,6 +159,8 @@ enum Message {
     Joining(Track, Result<Option<Album>, Error>),
     /// 这一批加入的都查完了。
     Joined(Vec<TrackId>),
+    /// 直接播放的视频所在的合集。
+    Opened(TrackId, Result<Option<Album>, Error>),
     /// 重新查到了一个合集。
     Refreshed(Album),
     Login(Arc<AtomicBool>, Update),
@@ -256,6 +258,8 @@ pub struct Engine {
     gathering: usize,
     /// 正在查的那些视频，移出播放列表后就不再等。
     joining: Vec<TrackId>,
+    /// 在搜索结果里点开的视频，正在查它的合集。换到别的视频就不再等。
+    opened: Option<TrackId>,
     /// 随机播放时已经抽中的下一个，提前加载的就是它。
     drawn: Option<TrackId>,
     /// 插播之前放的是哪一首，之后从它接着往下放。
@@ -392,6 +396,7 @@ impl Engine {
             shelf: None,
             albums: Albums::default(),
             gathering: 0,
+            opened: None,
             joining: Vec::new(),
             drawn: None,
             aside: None,
@@ -648,6 +653,11 @@ impl Engine {
                 self.joining.retain(|id| !tracks.contains(id));
                 self.dirty = true;
             }
+            Message::Opened(id, result) => {
+                self.gathering -= 1;
+                self.opened_album(&id, result);
+                self.dirty = true;
+            }
             Message::Refreshed(album) => self.refreshed(album),
             Message::Login(stop, update) => {
                 if self.login.as_ref().is_some_and(|(_, a)| a.owns(&stop)) {
@@ -836,6 +846,8 @@ impl Engine {
         index: usize,
     ) -> Result<(), String> {
         let track = tracks.get(index).cloned().ok_or("未找到该视频")?;
+        let entry = self.album_with(&track);
+        self.leave_visited(entry.as_deref());
         self.mode = Mode::Results { query };
         self.results = (tracks, index);
         self.want_next = false;
@@ -843,7 +855,11 @@ impl Engine {
         self.searching = 0;
         self.upcoming = None;
         self.failures = 0;
-        self.start(track, true);
+        self.start(track.clone(), true);
+        match entry {
+            Some(id) => self.join_album(id, &track),
+            None => self.find_album(&track),
+        }
         Ok(())
     }
 
@@ -860,6 +876,8 @@ impl Engine {
         if query != RECOMMEND {
             self.remember_search(query);
         }
+        self.leave_visited(None);
+        (self.running, self.opened) = (None, None);
         self.mode = Mode::Fm {
             query: query.to_owned(),
         };
@@ -969,6 +987,7 @@ impl Engine {
             None => self.first_pick(&track),
         };
         let pick = pick.ok_or("未找到该视频")?;
+        self.leave_visited(None);
         self.mode = Mode::Favorites { group };
         self.want_next = false;
         self.search += 1;
@@ -1146,6 +1165,7 @@ impl Engine {
 
     fn start_part(&mut self, track: Track) {
         let (picked, aside, running) = (self.picked, self.aside.take(), self.running.take());
+        let opened = self.opened.take();
         if let Some(entry) = self
             .queue
             .iter_mut()
@@ -1156,6 +1176,7 @@ impl Engine {
         }
         self.start(track, false);
         (self.picked, self.aside, self.running) = (picked, aside, running);
+        self.opened = opened;
     }
 
     /// 插播一首，放完后继续原来的随机 FM、收藏或搜索结果。
@@ -1192,13 +1213,7 @@ impl Engine {
             }
         };
         match video {
-            Some(video) => {
-                let id = self.queue[index].id.clone();
-                self.aim(index, video, track.part);
-                self.start_aside(track);
-                self.refresh(&id);
-                self.running = Some(id);
-            }
+            Some(video) => self.enter(index, video, track),
             None => {
                 self.queue.remove(index);
                 self.start_aside(track);
@@ -1238,11 +1253,7 @@ impl Engine {
             }
             // 点名要听的，标记过不感兴趣也放
             let track = self.albums.videos(entry)[at].clone();
-            let id = entry.clone();
-            self.aim(index, at, 0);
-            self.start_aside(track);
-            self.refresh(&id);
-            self.running = Some(id);
+            self.enter(index, at, track);
             return Ok(());
         }
         if same {
@@ -1257,11 +1268,12 @@ impl Engine {
     fn enqueue(&mut self, tracks: Vec<Track>) {
         let mut unknown = Vec::new();
         for mut track in tracks {
-            if self
-                .queue
-                .iter()
-                .any(|t| t.stands_for(track.source, &track.id))
-            {
+            let mut queue = self.queue.iter_mut();
+            if let Some(entry) = queue.find(|t| t.stands_for(track.source, &track.id)) {
+                if let Some(place) = entry.collection.as_mut().filter(|c| c.visiting) {
+                    place.visiting = false;
+                    place.added.push(entry.id.clone());
+                }
                 continue;
             }
             if track.collection.is_some() {
@@ -1436,6 +1448,7 @@ impl Engine {
         self.picked = false;
         self.aside = None;
         self.running = None;
+        self.opened = None;
         self.track = Some(track);
         self.dirty = true;
         self.load();

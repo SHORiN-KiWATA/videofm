@@ -1281,10 +1281,15 @@ fn collections_queue_as_one() {
 fn a_collection_is_only_added_once() {
     let rig = Rig::new("album-once");
     let (list, album) = with_album(&rig, "长组");
+    let searched = rig.backend.albums.load(Ordering::Relaxed);
     let status = add(&rig, &[&album[4], &album[2], &album[3]]);
     assert_eq!(status.queue.len(), 1);
     assert_eq!(at(&status.queue[0]).0, 2, "加入的每一个都会放到");
-    assert_eq!(rig.backend.albums.load(Ordering::Relaxed), 1, "只查一次");
+    assert_eq!(
+        rig.backend.albums.load(Ordering::Relaxed),
+        searched + 1,
+        "只查一次"
+    );
     let status = add(&rig, &[&album[1], &album[5], &album[1]]);
     assert_eq!(status.queue.len(), 1);
     assert_eq!(at(&status.queue[0]).0, 1);
@@ -1310,6 +1315,143 @@ fn a_collection_is_only_added_once() {
     assert!(rig.playing().same(&album[4]), "移出后放完当前这个");
     assert_eq!(number(&rig), None);
     assert!(next(&rig).same(&list[1]), "后面的不再放");
+}
+
+fn open(rig: &Rig, tracks: &[Track], index: usize) {
+    rig.ask(Request::PlayResults {
+        query: "长组".into(),
+        tracks: tracks.to_vec(),
+        index,
+    });
+}
+
+#[test]
+fn opening_a_result_brings_its_collection() {
+    let mut rig = Rig::new("album-open");
+    let album = results(&rig, "长组");
+    let extra = results(&rig, "长书");
+    // 第 2 个的合集里还有第 4、5 个
+    let list = [&extra[0], &album[3], &extra[1], &album[5], &album[0]].map(Track::clone);
+    open(&rig, &list, 1);
+    assert!(rig.playing().same(&album[3]));
+    let status = rig.until("查完", |s| !s.gathering);
+    assert_eq!(at(&status.queue[0]), (3, 6, album[3].id.as_str()));
+    assert_eq!(number(&rig), Some(4));
+    assert!(!status.queued(&album[3]), "还可以再特意加入");
+    rig = reopen(rig, |_| {});
+    rig.ask(Request::Play);
+    assert!(rig.playing().same(&album[3]));
+    assert!(next(&rig).same(&album[4]));
+    assert!(next(&rig).same(&album[5]));
+    rig.ask(Request::Prev);
+    assert!(rig.playing().same(&album[4]));
+    assert!(next(&rig).same(&album[5]));
+    assert!(next(&rig).same(&extra[1]), "合集放完，接着放搜索结果");
+    assert!(rig.ask(Request::Status).queue.is_empty());
+    assert!(next(&rig).same(&album[0]), "在合集里放过的不再放");
+    let status = rig.ask(Request::Status);
+    assert!(status.queue.is_empty(), "自动轮到的只放这一个");
+
+    open(&rig, &list, 1);
+    rig.until("查完", |s| !s.gathering);
+    rig.ask(Request::Prev);
+    assert!(rig.playing().same(&album[2]));
+    rig.ask(Request::Dequeue { track: None });
+    assert!(next(&rig).same(&extra[1]), "移出后不再放合集");
+}
+
+#[test]
+fn opening_something_else_leaves_the_collection() {
+    let rig = Rig::new("album-leave");
+    let (album, other) = (results(&rig, "长组"), results(&rig, "长组二"));
+    let extra = results(&rig, "长书");
+    let list = [&album[1], &other[2], &extra[0], &album[4]].map(Track::clone);
+    let queue = |rig: &Rig| {
+        let status = rig.until("查完", |s| !s.gathering);
+        let all = status.queue.iter().map(|t| t.title.clone());
+        all.collect::<Vec<_>>()
+    };
+    open(&rig, &list, 0);
+    assert_eq!(queue(&rig), ["合集长组"]);
+    open(&rig, &list, 1);
+    assert_eq!(queue(&rig), ["合集长组二"], "换成后点开的");
+    open(&rig, &list, 2);
+    assert!(queue(&rig).is_empty());
+
+    // 插播别的，放完回到合集
+    open(&rig, &list, 0);
+    queue(&rig);
+    add(&rig, &[&extra[1]]);
+    rig.ask(Request::PlayQueued {
+        track: Some((&extra[1]).into()),
+        video: None,
+    });
+    assert!(rig.playing().same(&extra[1]));
+    assert!(next(&rig).same(&album[1]));
+
+    // 特意加入过的留着，点开时换到那个视频
+    add(&rig, &[&album[1]]);
+    assert!(rig.ask(Request::Status).queued(&album[1]));
+    let searched = rig.backend.albums.load(Ordering::Relaxed);
+    open(&rig, &list, 3);
+    assert!(rig.playing().same(&album[4]));
+    assert_eq!(number(&rig), Some(5));
+    assert_eq!(rig.backend.albums.load(Ordering::Relaxed), searched);
+    open(&rig, &list, 2);
+    assert_eq!(queue(&rig), ["合集长组"]);
+    rig.playing();
+    assert!(next(&rig).same(&album[4]), "先放播放列表里的");
+
+    rig.ask(Request::Dequeue { track: None });
+    open(&rig, &list, 0);
+    queue(&rig);
+    rig.fm("长");
+    rig.playing();
+    assert!(queue(&rig).is_empty());
+}
+
+#[test]
+fn opening_results_quickly() {
+    let rig = Rig::new("album-quick");
+    rig.backend.slow.store(true, Ordering::Relaxed);
+    let (album, other) = (results(&rig, "长组"), results(&rig, "长组二"));
+    let extra = results(&rig, "长书");
+    let list = [&album[1], &other[2], &extra[0], &album[4]].map(Track::clone);
+    for index in [0, 1, 2, 1, 1, 0] {
+        open(&rig, &list, index);
+    }
+    assert!(rig.playing().same(&album[1]), "不等合集查完");
+    let status = rig.until("查完", |s| !s.gathering);
+    assert_eq!(status.queue.len(), 1);
+    assert_eq!(at(&status.queue[0]).0, 1);
+    assert_eq!(number(&rig), Some(2));
+
+    for leave in [
+        Request::Next,
+        Request::Fm {
+            query: "长".into()
+        },
+    ] {
+        open(&rig, &list, 1);
+        rig.ask(leave);
+        rig.playing();
+        let status = rig.until("查完", |s| !s.gathering);
+        assert!(status.queue.is_empty(), "切走之后不再冒出来");
+    }
+
+    // 点开之后马上又加入同一个
+    open(&rig, &list, 0);
+    let status = add(&rig, &[&list[0]]);
+    assert_eq!(status.queue.len(), 1);
+    assert!(status.queued(&list[0]));
+    assert_eq!(number(&rig), Some(2));
+    assert!(next(&rig).same(&album[2]));
+
+    rig.backend.offline.store(true, Ordering::Relaxed);
+    open(&rig, &list, 1);
+    let status = rig.until("查完", |s| !s.gathering);
+    assert!(status.error.unwrap().contains("只播放这一个"));
+    assert!(rig.playing().same(&list[1]));
 }
 
 #[test]
@@ -1787,7 +1929,16 @@ fn random_operations_keep_the_place() {
             };
             let status = rig.ask(Request::Status);
             let queued = random.choice(&status.queue).unwrap_or(&video).clone();
-            let request = match random.u8(..18) {
+            let request = match random.u8(..20) {
+                18..=19 => {
+                    let mut tracks = albums.concat();
+                    random.shuffle(&mut tracks);
+                    Request::PlayResults {
+                        query: "长组".into(),
+                        tracks,
+                        index: random.usize(..18),
+                    }
+                }
                 0..=2 => Request::Enqueue {
                     tracks: vec![video, extra[random.usize(..6)].clone()],
                 },
@@ -1845,6 +1996,8 @@ fn random_operations_keep_the_place() {
             if let (Some(place), Some(track)) = (status.collection, status.track) {
                 let request = Request::Collection { track: place.id };
                 match rig.handle.request(request) {
+                    // 两次询问之间合集更新了
+                    Response::Results(videos) if videos.len() as u32 != place.count => {}
                     Response::Results(videos) => {
                         let shown = &videos[place.number as usize - 1];
                         assert!(shown.same(&track), "{seed}：位置对不上 {log:#?}");
@@ -1854,6 +2007,9 @@ fn random_operations_keep_the_place() {
             }
             let ids: HashSet<&str> = status.queue.iter().map(|t| t.id.as_str()).collect();
             assert_eq!(ids.len(), status.queue.len(), "{seed}：有重复的 {log:#?}");
+            let visiting = |t: &&Track| t.collection.as_ref().is_some_and(|c| c.visiting);
+            let visiting = status.queue.iter().filter(visiting).count();
+            assert!(visiting <= 1, "{seed}：点开过的没有移出 {log:#?}");
         }
     }
 }

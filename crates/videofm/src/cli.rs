@@ -243,11 +243,16 @@ impl Cli {
     fn play(&self, request: Request) -> Outcome {
         let mut connection = service::connect(&self.paths)?;
         let mut status = self.ask(&mut connection, &request)?;
+        let opening = self.wait && matches!(request, Request::PlayResults { .. });
         let end = Instant::now() + WAIT;
         while self.wait && status.playback == Playback::Loading {
             if Instant::now() > end {
                 return Err(Failure::Failed("30 秒内未能开始播放，后台仍在尝试".into()));
             }
+            thread::sleep(Duration::from_millis(50));
+            status = self.ask(&mut connection, &Request::Status)?;
+        }
+        while opening && status.gathering && Instant::now() < end {
             thread::sleep(Duration::from_millis(50));
             status = self.ask(&mut connection, &Request::Status)?;
         }
@@ -266,10 +271,12 @@ impl Cli {
         };
         value["title"] = json!(track.title);
         value["artist"] = json!(track.artist);
-        self.tell((
-            format!("{state}：{} · {}", track.title, track.artist),
-            value,
-        ))
+        let mut text = format!("{state}：{} · {}", track.title, track.artist);
+        if let Some(place) = &status.collection {
+            let (number, count) = (place.number, place.count);
+            text += &format!("\n合集：{}，第 {number}/{count} 个", place.title);
+        }
+        self.tell((text, value))
     }
 
     fn show(&self, status: &Status) -> Outcome {

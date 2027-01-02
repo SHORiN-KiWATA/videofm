@@ -160,6 +160,7 @@ fn collection() -> Track {
             video: "v49".into(),
             part: 0,
             added: vec!["v49".into()],
+            ..Collection::default()
         }),
         ..track(
             Source::Bilibili,
