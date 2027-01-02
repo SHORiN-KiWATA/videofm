@@ -71,7 +71,7 @@ impl Backend for Fake {
             online: None,
             collection: None,
             url: String::new(),
-            cover_url: String::new(),
+            cover_url: format!("{query}-{i}.jpg"),
         };
         Ok((0..6).map(track).collect())
     }
@@ -1645,6 +1645,22 @@ fn a_collection_grows() {
 }
 
 /// 合集“长组”后来新增在开头的第 `i` 个视频。
+#[test]
+fn a_borrowed_cover_stays() {
+    let rig = Rig::new("album-cover");
+    let (_, album) = with_album(&rig, "长组");
+    add(&rig, &[&album[3]]);
+    let rig = reopen(rig, |_| {});
+    rig.backend.newer.store(1, Ordering::Relaxed);
+    rig.ask(Request::PlayQueued {
+        track: Some(TrackId::from(&rig.ask(Request::Status).queue[0])),
+        video: Some(album[4].id.clone()),
+    });
+    // 更新时查的是第一个视频
+    let status = rig.until("更新", |s| at(&s.queue[0]).1 == 7);
+    assert_eq!(status.queue[0].cover_url, album[3].cover_url);
+}
+
 fn newer(video: &Track, i: u32) -> Track {
     Track {
         id: format!("长组-新-{i}"),

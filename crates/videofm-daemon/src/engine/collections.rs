@@ -285,8 +285,15 @@ impl Engine {
                 place.at = at as u32;
                 place
             });
+            // 合集没有封面时用的是某个视频的，不跟着这次查的视频变
+            let borrowed = |url: &str| videos.iter().any(|t| t.cover_url == url);
+            let cover = match borrowed(&track.cover_url) && borrowed(&entry.cover_url) {
+                true => std::mem::take(&mut track.cover_url),
+                false => entry.cover_url.clone(),
+            };
             *track = Track {
                 collection: place,
+                cover_url: cover,
                 ..entry.clone()
             };
         };

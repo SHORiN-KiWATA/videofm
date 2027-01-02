@@ -567,6 +567,13 @@ fn collections() {
     assert!(t.ui.find(Role::Status, notice).is_some());
     t.shot("collection-added");
     t.run(3000);
+    let mut long = collection();
+    (long.id, long.title) = ("season/8".into(), "一个名字特别长的合集".repeat(5));
+    t.fake.lock().unwrap().status.queue.push(long);
+    t.run(300);
+    t.shot("collection-added-long");
+    t.fake.lock().unwrap().status.queue.pop();
+    t.run(3000);
     t.shot("collection-queue");
     let row = t.ui.get(Role::Label, "三体有声书全集").rect();
     let row = (row.x + 20.0, row.y + 10.0);

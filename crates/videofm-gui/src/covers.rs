@@ -91,7 +91,7 @@ impl Covers {
         if track.cover_url.is_empty() {
             return None;
         }
-        let key = (TrackId::from(track), size);
+        let key = key(track, size);
         if let Some(cover) = self.loaded.get(&key) {
             return cover.clone();
         }
@@ -121,9 +121,7 @@ impl Covers {
     pub fn prune(&mut self, favorites: &[Favorite]) {
         let keep: HashSet<String> = favorites
             .iter()
-            .flat_map(|f| {
-                [Size::Large, Size::Thumb].map(|s| file_name(&(TrackId::from(&f.track), s)))
-            })
+            .flat_map(|f| [Size::Large, Size::Thumb].map(|s| file_name(&key(&f.track, s))))
             .collect();
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let name = entry.file_name();
@@ -133,6 +131,16 @@ impl Covers {
             }
         }
     }
+}
+
+fn key(track: &Track, size: Size) -> Key {
+    let mut id = TrackId::from(track);
+    if track.collection.is_some() {
+        // 合集会换封面，地址不同就不是同一张
+        let image = track.cover_url.rsplit('/').next().unwrap_or_default();
+        id.id = format!("{}-{image}", id.id);
+    }
+    (id, size)
 }
 
 fn file_name((id, size): &Key) -> String {

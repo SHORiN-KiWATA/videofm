@@ -573,14 +573,22 @@ impl Gui {
 
 /// 窗口顶部的一条提示，宽度跟着文字走，太长才换行。
 fn notify(ui: &mut Ui<'_>, tone: Tone, text: &str) {
-    let widths = text.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.0 });
+    let (padding, icon, gap) = (14.0, 16.0, 8.0);
+    let font = cpui::Font::ui(ui.theme().font_size);
+    let width = ui.font_system().measure(font, text).ceil() + 1.0;
+    // 普通提示前面没有图标
+    let mark = if tone == Tone::Neutral {
+        0.0
+    } else {
+        icon + gap
+    };
     let room = ui.window_size().0 - 28.0;
-    ui.set_toast_width((widths.sum::<f32>() + 62.0).clamp(120.0, room));
+    ui.set_toast_width((width + mark + 2.0 * padding).min(room));
     ui.toast(text)
         .key("notice")
         .tone(tone)
-        .icon_size(16)
-        .panel(|s| s.px(14).py(9).gap(8).rounded(19))
+        .icon_size(icon)
+        .panel(|s| s.px(padding).py(9).gap(gap).rounded(19))
         .duration(Duration::from_millis(2400));
 }
 

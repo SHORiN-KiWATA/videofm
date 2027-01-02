@@ -477,6 +477,11 @@ fn parse_album(view: View, id: &str) -> Option<Album> {
         return None;
     }
     let (mid, number) = (season.mid, season.id);
+    // 没有设置过封面的，网站给的是一张白底的占位图
+    let cover = match season.cover.is_empty() || season.cover.contains("/york-static/") {
+        true => videos[at].cover_url.clone(),
+        false => secure(&season.cover),
+    };
     let entry = Track {
         id: collection_id(number),
         source: Source::Bilibili,
@@ -494,7 +499,7 @@ fn parse_album(view: View, id: &str) -> Option<Album> {
             .iter()
             .fold(0, |sum, t| sum.saturating_add(t.duration)),
         url: format!("https://space.bilibili.com/{mid}/lists/{number}?type=season"),
-        cover_url: secure(&season.cover),
+        cover_url: cover,
     };
     Some(Album { entry, videos })
 }
@@ -690,6 +695,18 @@ mod tests {
         let read =
             |view: &Value, id: &str| parse_album(serde_json::from_value(view.clone()).unwrap(), id);
         let album = read(&both, "b").unwrap();
+        assert_eq!(album.entry.cover_url, "https://a/b.jpg");
+        for (cover, shown) in [
+            (
+                "//s1/bfs/templar/york-static/viedeo_material_default.png",
+                "https://a/b.jpg",
+            ),
+            ("http://a/c.jpg", "https://a/c.jpg"),
+        ] {
+            let mut view = both.clone();
+            view["ugc_season"]["cover"] = json!(cover);
+            assert_eq!(read(&view, "b").unwrap().entry.cover_url, shown);
+        }
         let ids: Vec<_> = album.videos.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, ["a", "b", "c"], "各小节接在一起，重复的只算一次");
         assert_eq!(album.videos[0].artist, "作者");
