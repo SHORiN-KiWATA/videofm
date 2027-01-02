@@ -50,7 +50,8 @@ struct Worker<'a> {
     stream: Option<(u32, Stream)>,
     /// 当前歌曲的分段表，跳转时不用重新取。
     opened: Option<(Entry, Client, Arc<Layout>)>,
-    started: Option<Entry>,
+    /// 已经出声的是哪一首，以及从哪次跳转开始的。
+    started: Option<(Entry, u64)>,
     events: &'a Sender<Event>,
 }
 
@@ -217,10 +218,14 @@ impl Worker<'_> {
             state.set_rate(rate);
         }
         self.current(turn)?.push(samples);
-        if self.started != Some(task.entry) {
+        if self.started != Some((task.entry, turn)) {
             self.keep_output(turn)?;
-            self.started = Some(task.entry);
-            let _ = self.events.send(Event::Started(task.entry));
+            let moved = self.started.is_some_and(|(entry, _)| entry == task.entry);
+            self.started = Some((task.entry, turn));
+            let _ = self.events.send(match moved {
+                true => Event::Moved(task.entry),
+                false => Event::Started(task.entry),
+            });
         }
         let limit = (f64::from(rate) * DECODE_AHEAD) as usize * CHANNELS;
         self.wait_until(turn, |state| state.pending() < limit)

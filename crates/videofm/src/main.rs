@@ -1,4 +1,6 @@
 mod cli;
+#[cfg(target_os = "linux")]
+mod mpris;
 mod paths;
 mod service;
 #[cfg(target_os = "linux")]

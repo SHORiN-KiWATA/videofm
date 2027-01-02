@@ -19,6 +19,7 @@ const REOPEN_AFTER: Duration = Duration::from_secs(10);
 pub struct Watching {
     pub serial: u64,
     pub state: protocol::Video,
+    pub paused: bool,
     display: Vec<(String, String)>,
     start: f64,
     window: Option<Window>,
@@ -37,6 +38,7 @@ impl Watching {
         Self {
             serial,
             state: protocol::Video::Opening,
+            paused: false,
             display,
             start,
             window: None,
@@ -73,6 +75,7 @@ impl Watching {
             volume,
             muted,
             display: &self.display,
+            paused: self.paused,
             hidden,
             chat: self.chat.clone(),
         };
@@ -107,9 +110,11 @@ impl Watching {
         }
     }
 
-    pub fn pause(&self) {
+    /// 窗口还没打开时先记着，打开时就是暂停的。
+    pub fn set_pause(&mut self, paused: bool) {
+        self.paused = paused;
         if let Some(window) = &self.window {
-            window.set_pause(true);
+            window.set_pause(paused);
         }
     }
 

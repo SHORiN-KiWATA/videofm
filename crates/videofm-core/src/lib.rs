@@ -96,6 +96,14 @@ impl Track {
         self.source.is_live()
     }
 
+    /// 分集视频带上这一集的标题 `part`。
+    pub fn full_title(&self, part: Option<&str>) -> String {
+        match part {
+            Some(part) => format!("{} P{} {part}", self.title, self.part + 1),
+            None => self.title.clone(),
+        }
+    }
+
     /// 显示用的时长，直播没有时长。
     pub fn length(&self) -> String {
         match self.is_live() {

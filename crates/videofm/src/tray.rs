@@ -1,8 +1,6 @@
 //! 托盘图标。由后台显示，所以关掉窗口后也在。
 
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use std::thread;
 
 use ksni::blocking::TrayMethods;
@@ -10,6 +8,8 @@ use ksni::menu::StandardItem;
 use ksni::{Icon, MenuItem, ToolTip};
 use videofm_core::protocol::Request;
 use videofm_daemon::{Handle, Now};
+
+use crate::service;
 
 const ICON_SIZE: i32 = 48;
 const MAX_TITLE: usize = 24;
@@ -50,30 +50,12 @@ pub fn show(handle: Handle, exe: PathBuf) {
 }
 
 impl Tray {
-    /// 打开窗口，已经开着就叫到前面。
     fn open(&self) {
-        let mut command = Command::new(&self.exe);
-        command
-            .arg("gui")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .env_remove("DESKTOP_STARTUP_ID")
-            .env_remove("XDG_ACTIVATION_TOKEN")
-            .process_group(0);
-        if let Some(token) = ksni::current_xdg_activation_token() {
-            command.env("XDG_ACTIVATION_TOKEN", token);
-        }
-        match command.spawn() {
-            Ok(mut window) => {
-                thread::spawn(move || window.wait());
-            }
-            Err(e) => eprintln!("无法打开窗口：{e}"),
-        }
+        service::open_window(&self.exe, ksni::current_xdg_activation_token());
     }
 
     fn title(&self) -> Option<String> {
-        let title = self.now.title.as_ref()?;
+        let title = &self.now.track.as_ref()?.title;
         let mut short: String = title.chars().take(MAX_TITLE).collect();
         if short.len() < title.len() {
             short.push('…');
@@ -138,7 +120,11 @@ impl ksni::Tray for Tray {
             );
             menu.push(MenuItem::Separator);
         }
-        let toggle = if self.now.playing { "暂停" } else { "播放" };
+        let toggle = if self.now.playing() {
+            "暂停"
+        } else {
+            "播放"
+        };
         menu.extend([
             item("打开窗口", Tray::open),
             item(toggle, |tray| {

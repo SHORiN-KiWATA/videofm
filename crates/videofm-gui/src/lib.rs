@@ -31,6 +31,7 @@ use draw::{Bars, Glyph};
 use link::{Event, Link};
 use look::{DARK, LIGHT, Look, WHITE};
 
+pub use covers::fetch_cover;
 pub use link::Connect;
 
 pub const WIDTH: f32 = 400.0;

@@ -146,6 +146,7 @@ enum Message {
         sender: Sender<Push>,
     },
     Observe(Sender<Now>),
+    Position(Sender<f64>),
     Player(Event),
     Found {
         search: u64,
@@ -174,11 +175,42 @@ enum Message {
     Download(u64, DownloadState),
 }
 
-/// 正在放什么，给托盘显示。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 正在放什么，给托盘和系统的媒体控制显示。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Now {
-    pub title: Option<String>,
-    pub playing: bool,
+    pub track: Option<Track>,
+    /// 当前视频有多集时，这一集的标题。
+    pub part: Option<String>,
+    pub playback: Playback,
+    /// 正在看视频时才有，为真表示没有暂停。
+    pub video: Option<bool>,
+    pub duration: f64,
+    pub volume: u8,
+    pub muted: bool,
+    /// 位置不是自然走到的次数，变了就该重新取 [`Handle::position`]。
+    pub jumps: u32,
+}
+
+impl Default for Now {
+    fn default() -> Self {
+        Self {
+            track: None,
+            part: None,
+            playback: Playback::Stopped,
+            video: None,
+            duration: 0.0,
+            volume: 0,
+            muted: false,
+            jumps: 0,
+        }
+    }
+}
+
+impl Now {
+    /// 正在听，或者马上就能听到。
+    pub fn playing(&self) -> bool {
+        matches!(self.playback, Playback::Playing | Playback::Loading)
+    }
 }
 
 /// 引擎的入口，可以随意复制给各个连接。
@@ -201,11 +233,18 @@ impl Handle {
         receiver
     }
 
-    /// 换了一首、播放或暂停时收到通知。
+    /// 先收到现在的情况，之后有变化时才收到，正常播放时不会一直通知。
     pub fn observe(&self) -> Receiver<Now> {
         let (sender, receiver) = channel();
         let _ = self.0.send(Message::Observe(sender));
         receiver
+    }
+
+    /// 现在放到第几秒。
+    pub fn position(&self) -> f64 {
+        let (sender, reply) = channel();
+        let _ = self.0.send(Message::Position(sender));
+        reply.recv().unwrap_or_default()
     }
 }
 
@@ -318,7 +357,10 @@ pub struct Engine {
     timer: Option<(Instant, u32)>,
     watchers: Vec<Watcher>,
     dirty: bool,
-    observer: Option<(Sender<Now>, Now)>,
+    observers: Vec<Sender<Now>>,
+    /// 最近一次通知的内容。
+    told: Now,
+    jumps: u32,
 
     /// 什么时候把播放进度存下来。
     save_at: Option<Instant>,
@@ -440,7 +482,9 @@ impl Engine {
             timer: None,
             watchers: Vec::new(),
             dirty: false,
-            observer: None,
+            observers: Vec::new(),
+            told: Now::default(),
+            jumps: 0,
             save_at: None,
         };
         if let Some(session) = engine.store.load_session()? {
@@ -461,6 +505,7 @@ impl Engine {
                     .recv()
                     .map_err(|_| RecvTimeoutError::Disconnected),
             };
+            let mut changed = message.is_ok();
             match message {
                 Ok(Message::Request(request @ (Request::Shutdown | Request::Quit), reply)) => {
                     if request == Request::Quit {
@@ -489,24 +534,39 @@ impl Engine {
                 self.dirty = true;
             }
             if std::mem::take(&mut self.dirty) {
+                changed = true;
                 self.push_status();
             }
-            self.tell_observer();
+            if changed {
+                self.tell_observers();
+            }
             self.keep_session();
         }
     }
 
-    fn tell_observer(&mut self) {
-        let Some((sender, last)) = &mut self.observer else {
+    fn tell_observers(&mut self) {
+        if self.observers.is_empty() {
             return;
-        };
-        let now = Now {
-            title: self.track.as_ref().map(|t| t.title.clone()),
-            playing: matches!(self.playback, Playback::Playing | Playback::Loading),
-        };
-        if now != *last {
-            let _ = sender.send(now.clone());
-            *last = now;
+        }
+        let now = self.summary();
+        if now != self.told {
+            self.observers.retain(|o| o.send(now.clone()).is_ok());
+            self.told = now;
+        }
+    }
+
+    fn summary(&self) -> Now {
+        Now {
+            track: self.track.clone(),
+            part: (self.track.as_ref())
+                .and_then(|t| self.parts.get(t.part as usize))
+                .cloned(),
+            playback: self.playback,
+            video: self.video.as_ref().map(|v| !v.paused),
+            duration: self.duration,
+            volume: self.settings.volume,
+            muted: self.settings.muted,
+            jumps: self.jumps,
         }
     }
 
@@ -606,7 +666,10 @@ impl Engine {
 
     fn handle(&mut self, message: Message) {
         // 只是查询状态时没有变化可存
-        if !matches!(message, Message::Request(Request::Status, _)) {
+        if !matches!(
+            message,
+            Message::Request(Request::Status, _) | Message::Position(_)
+        ) {
             self.save_within(SAVE_SOON);
         }
         match message {
@@ -642,7 +705,14 @@ impl Engine {
                 self.watchers.push(Watcher { spectrum, sender });
                 self.dirty = true;
             }
-            Message::Observe(sender) => self.observer = Some((sender, Now::default())),
+            Message::Observe(sender) => {
+                if sender.send(self.summary()).is_ok() {
+                    self.observers.push(sender);
+                }
+            }
+            Message::Position(reply) => {
+                let _ = reply.send(self.now());
+            }
             Message::Player(event) => self.player_event(event),
             Message::Found { search, result } if search == self.search => self.found(result),
             Message::Found { .. } => {}
@@ -718,6 +788,11 @@ impl Engine {
                 Playback::Playing | Playback::Loading => self.pause(),
                 _ => self.resume()?,
             },
+            Request::PauseVideo { on } => {
+                if let Some(video) = &mut self.video {
+                    video.set_pause(on);
+                }
+            }
             Request::Next => {
                 self.failures = 0;
                 self.advance(false);
@@ -1601,11 +1676,14 @@ impl Engine {
                     self.duration = duration;
                 }
                 self.playback = Playback::Playing;
+                // 取地址和缓冲花了时间，位置到这时才开始走
+                self.jumps += 1;
                 self.failures = 0;
                 self.error = None;
                 self.note_played();
                 self.prepare_next();
             }
+            Event::Moved(entry) if self.entry == Some(entry) => self.jumps += 1,
             Event::Finished(entry) if self.entry == Some(entry) => {
                 self.entry = None;
                 self.advance(true);
@@ -1708,8 +1786,8 @@ impl Engine {
     }
 
     fn pause(&mut self) {
-        if let Some(video) = &self.video {
-            video.pause();
+        if let Some(video) = &mut self.video {
+            video.set_pause(true);
             return;
         }
         match self.playback {
@@ -1786,8 +1864,13 @@ impl Engine {
         }
         let seconds = seconds.clamp(0.0, (self.duration - 1.0).max(0.0));
         if let Some(video) = &mut self.video {
+            // mpv 跳到之后会再通知
             video.seek(seconds);
-        } else if self.entry.is_some() && self.playback != Playback::Loading {
+            self.position = seconds;
+            return Ok(());
+        }
+        self.jumps += 1;
+        if self.entry.is_some() {
             self.player.seek(seconds);
         } else {
             self.resume_at = seconds;
@@ -2088,10 +2171,7 @@ impl Engine {
             self.duration = video.duration;
         }
         let part = self.parts.get(track.part as usize);
-        let title = match part {
-            Some(part) => format!("{} P{} {part}", track.title, track.part + 1),
-            None => track.title.clone(),
-        };
+        let title = track.full_title(part.map(String::as_str));
         let sound = (self.settings.volume, self.settings.muted);
         let outbox = self.outbox.clone();
         let opened = watching.open(&video, &title, sound, self.hidden, move |event| {
@@ -2112,9 +2192,16 @@ impl Engine {
                     video.state = protocol::Video::Playing;
                     video.show_comments(&self.settings.danmaku);
                 }
+                self.jumps += 1;
                 self.failures = 0;
                 self.note_played();
             }
+            Event::Paused(paused) => {
+                if let Some(video) = &mut self.video {
+                    video.paused = paused;
+                }
+            }
+            Event::Jumped => self.jumps += 1,
             Event::Closed { ended: true } if self.is_live() => {
                 // 断流了就重新打开，已经下播的会在取地址时发现
                 let again = self.video.as_mut().is_some_and(Watching::reopen);
@@ -2161,7 +2248,11 @@ impl Engine {
 
     /// 视频放不了就接着听。
     fn video_failed(&mut self, reason: String) {
+        let paused = self.video.as_ref().is_some_and(|v| v.paused);
         let _ = self.resume();
+        if paused {
+            self.pause();
+        }
         self.error = Some(reason);
         self.dirty = true;
     }

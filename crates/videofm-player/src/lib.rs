@@ -30,6 +30,8 @@ pub type Entry = u64;
 pub enum Event {
     /// 已经出声。
     Started(Entry),
+    /// 跳转之后重新缓冲好，从新的位置出声。
+    Moved(Entry),
     /// 自然播完。
     Finished(Entry),
     Failed(Entry, String),

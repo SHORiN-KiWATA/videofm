@@ -127,6 +127,10 @@ pub enum Request {
         /// 窗口显示在哪里，见 [`display`]。
         display: Vec<(String, String)>,
     },
+    /// 暂停或继续正在看的视频，不关窗口。没有在看时不起作用。
+    PauseVideo {
+        on: bool,
+    },
     /// 关闭视频，接着听。
     CloseVideo,
     /// 下载视频，`path` 是保存的完整路径。

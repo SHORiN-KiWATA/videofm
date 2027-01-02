@@ -168,6 +168,11 @@ fn file_name((id, size): &Key) -> String {
     format!("{source}-{safe}-{size}.img")
 }
 
+/// 下载封面大图，原样返回图片文件的内容。
+pub fn fetch_cover(track: &Track) -> Option<Vec<u8>> {
+    download(&address(track, Size::Large)).ok()
+}
+
 /// 两个网站都能按需要的大小给图。
 fn address(track: &Track, size: Size) -> String {
     match (track.source, size) {

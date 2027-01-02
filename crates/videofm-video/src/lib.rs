@@ -37,6 +37,10 @@ pub enum Event {
     Started,
     /// 在 mpv 里改了音量，0 到 100。
     Sound { volume: u8, muted: bool },
+    /// 暂停或继续了，刚打开时也会通知一次。
+    Paused(bool),
+    /// 跳到了别的位置。
+    Jumped,
     /// 窗口已关闭，`ended` 为放到了结尾。
     Closed { ended: bool },
     /// 没放出来。
@@ -49,6 +53,7 @@ pub struct Options<'a> {
     pub start: f64,
     pub volume: u8,
     pub muted: bool,
+    pub paused: bool,
     /// 窗口显示在哪里，来自请求打开的程序。
     pub display: &'a [(String, String)],
     /// 不出画面也不出声，供测试使用。
@@ -86,6 +91,10 @@ impl Window {
             .arg(format!(
                 "--mute={}",
                 if options.muted { "yes" } else { "no" }
+            ))
+            .arg(format!(
+                "--pause={}",
+                if options.paused { "yes" } else { "no" }
             ))
             .arg(format!("--force-media-title={}", options.title))
             .envs(options.display.iter().map(|(k, v)| (k, v)));
@@ -153,7 +162,7 @@ impl Window {
             chat.restart();
             window.command(json!(["observe_property", 4, "osd-dimensions"]));
         }
-        for (id, name) in [(1, "time-pos"), (2, "volume"), (3, "mute")] {
+        for (id, name) in [(1, "time-pos"), (2, "volume"), (3, "mute"), (5, "pause")] {
             window.command(json!(["observe_property", id, name]));
         }
         let (child, position) = (window.child.clone(), window.position.clone());
@@ -248,6 +257,7 @@ fn follow(
     events: &impl Fn(Event),
 ) -> Event {
     let (mut started, mut ended, mut reason) = (false, false, None);
+    let mut jumped = false;
     let overlay = |command: Option<Value>| {
         if let Some(command) = command {
             send(&stream, &json!({ "command": command }));
@@ -265,6 +275,11 @@ fn follow(
             Some("property-change") if message["name"] == "osd-dimensions" => {
                 let ratio = message["data"]["aspect"].as_f64();
                 overlay(chat.zip(ratio).and_then(|(chat, ratio)| chat.resize(ratio)));
+            }
+            Some("property-change") if message["name"] == "pause" => {
+                if let Some(paused) = message["data"].as_bool() {
+                    events(Event::Paused(paused));
+                }
             }
             Some("property-change") if message["name"] != "time-pos" => {
                 let mut now = sound;
@@ -288,12 +303,17 @@ fn follow(
                 if let Some(at) = message["data"].as_f64() {
                     overlay(chat.and_then(|chat| chat.advance(at)));
                     position.store((base + at.max(0.0)).to_bits(), Ordering::Relaxed);
+                    // 等新的位置到了再通知
+                    if std::mem::take(&mut jumped) {
+                        events(Event::Jumped);
+                    }
                 }
             }
             Some("playback-restart") if !started => {
                 started = true;
                 events(Event::Started);
             }
+            Some("playback-restart") => jumped = true,
             Some("end-file") => {
                 ended = message["reason"] == "eof";
                 reason = message["file_error"].as_str().map(str::to_owned);
@@ -315,6 +335,42 @@ fn follow(
 mod tests {
     use super::*;
     use std::sync::mpsc::channel;
+
+    #[test]
+    fn reports_pauses_and_jumps() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let (sender, events) = channel();
+        let change = |name: &str, data: Value| {
+            json!({ "event": "property-change", "name": name, "data": data }).to_string() + "\n"
+        };
+        let restart = json!({ "event": "playback-restart" }).to_string() + "\n";
+        let text = change("pause", json!(false))
+            + &restart
+            + &change("time-pos", json!(1.0))
+            + &change("pause", json!(true))
+            + &restart
+            + &change("time-pos", json!(40.0))
+            + &change("time-pos", json!(41.0));
+        theirs.write_all(text.as_bytes()).unwrap();
+        drop(theirs);
+        let position = AtomicU64::new(0);
+        let setting = AtomicUsize::new(0);
+        follow(ours, (&position, 0.0), &setting, (75, false), None, &|e| {
+            let at = f64::from_bits(position.load(Ordering::Relaxed));
+            let _ = sender.send((e, at));
+        });
+        drop(sender);
+        let seen: Vec<_> = events.iter().collect();
+        assert_eq!(
+            seen,
+            [
+                (Event::Paused(false), 0.0),
+                (Event::Started, 0.0),
+                (Event::Paused(true), 1.0),
+                (Event::Jumped, 40.0)
+            ]
+        );
+    }
 
     /// 代替 mpv 说话，检查哪些音量变化会上报。
     #[test]

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1091,11 +1092,120 @@ fn quitting_tells_the_windows() {
     rig.fm("长");
     let title = rig.playing().title;
     rig.ask(Request::Pause);
-    let paused = |now: Now| now.title.as_ref() == Some(&title) && !now.playing;
+    let paused = |now: Now| now.track.as_ref().is_some_and(|t| t.title == title) && !now.playing();
     while !paused(tray.recv_timeout(Duration::from_secs(2)).unwrap()) {}
     rig.ask(Request::Quit);
     rig.engine.take().unwrap().join().unwrap();
     assert!(window.iter().any(|push| push == Push::Quit));
+}
+
+/// 一直收到符合条件的为止。
+fn told(changes: &Receiver<Now>, what: &str, ok: impl Fn(&Now) -> bool) -> Now {
+    loop {
+        match changes.recv_timeout(Duration::from_secs(6)) {
+            Ok(now) if ok(&now) => return now,
+            Ok(_) => {}
+            Err(e) => panic!("没有等到：{what}（{e}）"),
+        }
+    }
+}
+
+#[test]
+fn observers_hear_only_about_changes() {
+    let rig = Rig::new("observe");
+    let (one, two) = (rig.handle.observe(), rig.handle.observe());
+    assert_eq!(one.recv().unwrap().playback, Playback::Stopped);
+    rig.fm("长");
+    let track = rig.playing();
+    let now = told(&one, "播放", |n| n.playback == Playback::Playing);
+    assert!(now.track.unwrap().same(&track) && now.jumps > 0);
+    told(&two, "每一方都收到", |n| {
+        n.playback == Playback::Playing
+    });
+    // 有窗口看着也一样，位置自然前进不通知
+    let _window = rig.handle.watch(true);
+    thread::sleep(Duration::from_millis(1300));
+    while let Ok(next) = one.try_recv() {
+        assert_eq!(next.jumps, now.jumps);
+    }
+    let from = rig.handle.position();
+    assert!(from > 1.0);
+    thread::sleep(Duration::from_millis(300));
+    assert!(rig.handle.position() > from && one.try_recv().is_err());
+
+    rig.ask(Request::Seek { seconds: 30.0 });
+    told(&one, "跳转", |n| n.jumps == now.jumps + 1);
+    told(&one, "重新出声", |n| n.jumps == now.jumps + 2);
+    assert!((30.0..31.0).contains(&rig.handle.position()));
+}
+
+#[test]
+fn seeking_while_loading_is_kept() {
+    let rig = Rig::new("seek-early");
+    let mut tracks = results(&rig, "长");
+    tracks.iter_mut().for_each(|t| t.duration = 60);
+    for (index, wait) in [0, 1, 2, 4, 8, 16].into_iter().enumerate() {
+        rig.ask(Request::PlayResults {
+            query: "长".into(),
+            tracks: tracks.clone(),
+            index: index % tracks.len(),
+        });
+        thread::sleep(Duration::from_millis(wait));
+        rig.ask(Request::Seek { seconds: 30.0 });
+        let status = rig.until("播放", |s| s.playback == Playback::Playing);
+        thread::sleep(Duration::from_millis(50));
+        let at = rig.handle.position();
+        assert!((29.9..33.0).contains(&at), "{wait} {at} {status:?}");
+    }
+}
+
+#[test]
+fn video_can_be_paused_without_closing() {
+    let rig = Rig::new("video-pause");
+    if !rig.ask(Request::Status).has_mpv {
+        return;
+    }
+    rig.ask(Request::PauseVideo { on: true });
+    rig.fm("长");
+    rig.playing();
+    let changes = rig.handle.observe();
+    watch(&rig);
+    rig.until("出画面", |s| s.video == Some(Video::Playing));
+    told(&changes, "在放", |n| n.video == Some(true));
+    rig.ask(Request::PauseVideo { on: true });
+    let paused = told(&changes, "停住", |n| n.video == Some(false));
+    rig.ask(Request::Seek { seconds: 40.0 });
+    told(&changes, "跳到之后才通知", |n| {
+        n.jumps > paused.jumps
+    });
+    assert!((39.0..41.0).contains(&rig.handle.position()));
+    rig.ask(Request::PauseVideo { on: false });
+    told(&changes, "继续", |n| n.video == Some(true));
+    assert_eq!(rig.ask(Request::Status).video, Some(Video::Playing));
+
+    // 窗口还没打开时就暂停，第一次没放出来要重试也一样
+    for query in ["长", "长挫"] {
+        rig.fm(query);
+        rig.playing();
+        watch(&rig);
+        rig.ask(Request::PauseVideo { on: true });
+        let at = rig
+            .until("出画面", |s| s.video == Some(Video::Playing))
+            .position;
+        thread::sleep(Duration::from_millis(400));
+        assert!(rig.handle.position() < at + 0.2, "{query}");
+        let now = rig.handle.observe().recv().unwrap();
+        assert_eq!(now.video, Some(false));
+    }
+
+    // 视频放不了，接着听的时候也还是暂停
+    rig.fm("长盲");
+    rig.playing();
+    watch(&rig);
+    rig.ask(Request::PauseVideo { on: true });
+    rig.until("放不了", |s| s.video.is_none());
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(rig.ask(Request::Status).playback, Playback::Paused);
 }
 
 fn rooms(query: &str) -> Vec<Track> {

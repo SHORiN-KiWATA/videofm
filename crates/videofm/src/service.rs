@@ -54,7 +54,10 @@ pub fn run(paths: &Paths) -> io::Result<()> {
     let (engine, handle) = Engine::new(Arc::new(Sources::default()), store, output)?;
     let listener = videofm_ipc::listen(&paths.socket())?;
     #[cfg(target_os = "linux")]
-    crate::tray::show(handle.clone(), paths.exe.clone());
+    {
+        crate::tray::show(handle.clone(), paths.exe.clone());
+        crate::mpris::show(handle.clone(), paths.exe.clone(), paths.runtime.clone());
+    }
     let watching = Arc::new(AtomicUsize::new(0));
     let count = watching.clone();
     thread::spawn(move || {
@@ -94,6 +97,29 @@ fn serve(mut connection: Connection, handle: &Handle, watching: &AtomicUsize) ->
             return result;
         }
         connection.send(&handle.request(request))?;
+    }
+}
+
+/// 打开窗口，已经开着就叫到前面。`token` 是桌面给的激活凭据。
+#[cfg(target_os = "linux")]
+pub fn open_window(exe: &Path, token: Option<String>) {
+    let mut command = Command::new(exe);
+    command
+        .arg("gui")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .env_remove("DESKTOP_STARTUP_ID")
+        .env_remove("XDG_ACTIVATION_TOKEN")
+        .process_group(0);
+    if let Some(token) = token {
+        command.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    match command.spawn() {
+        Ok(mut window) => {
+            thread::spawn(move || window.wait());
+        }
+        Err(e) => eprintln!("无法打开窗口：{e}"),
     }
 }
 
