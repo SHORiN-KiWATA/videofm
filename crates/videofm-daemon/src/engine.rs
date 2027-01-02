@@ -1,6 +1,8 @@
 //! 播放引擎。全部状态归一个线程所有，网络请求在别的线程做完再送回来。
 
-use std::collections::HashMap;
+mod collections;
+
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -10,20 +12,21 @@ use std::time::{Duration, Instant};
 
 use crate::video::{Job, Watching};
 use videofm_core::protocol::{
-    self, Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Part, Playback, Push,
-    Request, Response, Status, TrackId,
+    self, Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Part, Place,
+    Playback, Push, Request, Response, Status, TrackId,
 };
 use videofm_core::{EndBehavior, FavMode, Favorite, Settings, Sort, Source, Track};
 use videofm_player::{Entry, Event, Output, Player};
 use videofm_source::{
-    Comment, Comments, Error, MAX_PAGE, OFFLINE, Poll, Progress, Rules, Sources, Stream, Ticket,
-    Video,
+    Album, Comment, Comments, Error, MAX_PAGE, OFFLINE, Poll, Progress, Rules, Sources, Stream,
+    Ticket, Video,
 };
 
 use crate::Store;
+use crate::albums::Albums;
 use crate::fm::{Pool, RECOMMEND, search_words};
 use crate::login::{Attempt, Update};
-use crate::session::Session;
+use crate::session::{Session, Shelf};
 use crate::store::Account as Saved;
 
 const FRAME: Duration = Duration::from_millis(33);
@@ -59,6 +62,8 @@ pub trait Backend: Send + Sync + 'static {
         sort: Sort,
     ) -> Result<Vec<Track>, Error>;
     fn resolve(&self, track: &Track) -> Result<Stream, Error>;
+    /// 视频所在的合集。
+    fn album(&self, track: &Track) -> Result<Option<Album>, Error>;
     fn set_login(&self, cookie: Option<String>);
     fn login_start(&self) -> Result<Ticket, Error>;
     fn login_poll(&self, ticket: &Ticket) -> Result<Poll, Error>;
@@ -87,6 +92,9 @@ impl Backend for Sources {
     }
     fn resolve(&self, track: &Track) -> Result<Stream, Error> {
         Sources::resolve(self, track)
+    }
+    fn album(&self, track: &Track) -> Result<Option<Album>, Error> {
+        Sources::album(self, track)
     }
     fn set_login(&self, cookie: Option<String>) {
         Sources::set_login(self, cookie);
@@ -147,6 +155,12 @@ enum Message {
         track: Track,
         result: Result<Stream, Error>,
     },
+    /// 刚加入播放列表的视频属于哪个合集。
+    Joining(Track, Result<Option<Album>, Error>),
+    /// 这一批加入的都查完了。
+    Joined(Vec<TrackId>),
+    /// 重新查到了一个合集。
+    Refreshed(Album),
     Login(Arc<AtomicBool>, Update),
     /// 启动时核对登录是否还有效。
     Checked(Result<Option<String>, Error>),
@@ -200,6 +214,12 @@ fn episode(track: &Track) -> Episode {
     (track.into(), track.part)
 }
 
+/// 收藏里接下来放的视频。`place` 是它在合集里的位置，单独收藏的没有。
+struct Pick {
+    track: Track,
+    place: Option<Shelf>,
+}
+
 struct Ready {
     stream: Stream,
     at: Instant,
@@ -223,8 +243,19 @@ pub struct Engine {
     /// 这一轮实际拿去搜索的词。
     played: Vec<Track>,
     disliked: Vec<Track>,
-    /// 播放列表里还没放的。
+    /// 不感兴趣的视频和合集，以及那些合集里的全部视频。
+    unwanted: HashSet<TrackId>,
+    /// 播放列表里还没放的。合集放着的时候也在，整个放完才移出。
     queue: Vec<Track>,
+    /// 播放列表里正在放的合集，放到第几个记在它自己那里。
+    running: Option<String>,
+    /// 收藏里正在放的合集，以及放到了第几个。插播时不变，之后从它接着放。
+    shelf: Option<Shelf>,
+    albums: Albums,
+    /// 有几批刚加入的视频还在查属于哪个合集。
+    gathering: usize,
+    /// 正在查的那些视频，移出播放列表后就不再等。
+    joining: Vec<TrackId>,
     /// 随机播放时已经抽中的下一个，提前加载的就是它。
     drawn: Option<TrackId>,
     /// 插播之前放的是哪一首，之后从它接着往下放。
@@ -355,7 +386,13 @@ impl Engine {
             searches,
             played,
             disliked,
+            unwanted: HashSet::new(),
             queue: Vec::new(),
+            running: None,
+            shelf: None,
+            albums: Albums::default(),
+            gathering: 0,
+            joining: Vec::new(),
             drawn: None,
             aside: None,
             account,
@@ -404,6 +441,7 @@ impl Engine {
         if let Some(session) = engine.store.load_session()? {
             engine.restore(session);
         }
+        engine.ready_albums();
         Ok((engine, handle))
     }
 
@@ -494,6 +532,8 @@ impl Engine {
             picked: self.picked,
             aside: self.aside.clone(),
             queue: self.queue.clone(),
+            running: self.running.clone(),
+            shelf: self.shelf.clone(),
             results: self.results.clone(),
             history: self.history.clone(),
             upcoming: self.upcoming.clone(),
@@ -504,6 +544,11 @@ impl Engine {
         if let Err(e) = self.store.save_session(&session) {
             eprintln!("播放进度保存失败：{e}");
         }
+        let favorites = self.favorites.iter().map(|f| &f.track);
+        let all = self.queue.iter().chain(favorites).chain(&self.disliked);
+        let used = all.filter(|t| t.collection.is_some());
+        let used = used.map(|t| t.id.as_str()).collect();
+        self.albums.keep(&self.store, &used);
     }
 
     /// 停在上次的位置，等用户按播放。
@@ -527,6 +572,8 @@ impl Engine {
         self.picked = session.picked;
         self.aside = session.aside;
         self.queue = session.queue;
+        self.running = session.running;
+        self.shelf = session.shelf;
         self.results = session.results;
         self.history = session.history;
         self.upcoming = session.upcoming;
@@ -571,6 +618,12 @@ impl Engine {
                 let sort = sort.unwrap_or(self.settings.sort);
                 self.list_results(query.trim(), (source, page, sort), reply);
             }
+            Message::Request(Request::Collection { track }, reply) => {
+                let _ = reply.send(match self.albums.videos(&track.id) {
+                    [] => Response::Error("未找到该合集".into()),
+                    videos => Response::Results(videos.to_vec()),
+                });
+            }
             Message::Request(request, reply) => {
                 let response = match self.request(request) {
                     Ok(()) => Response::Ok(Box::new(self.status())),
@@ -589,6 +642,13 @@ impl Engine {
             Message::Found { search, result } if search == self.search => self.found(result),
             Message::Found { .. } => {}
             Message::Resolved { track, result } => self.resolved(track, result),
+            Message::Joining(video, result) => self.found_album(&video, result),
+            Message::Joined(tracks) => {
+                self.gathering -= 1;
+                self.joining.retain(|id| !tracks.contains(id));
+                self.dirty = true;
+            }
+            Message::Refreshed(album) => self.refreshed(album),
             Message::Login(stop, update) => {
                 if self.login.as_ref().is_some_and(|(_, a)| a.owns(&stop)) {
                     self.login_update(update);
@@ -628,6 +688,7 @@ impl Engine {
             | Request::Watch { .. }
             | Request::Describe { .. }
             | Request::Search { .. }
+            | Request::Collection { .. }
             | Request::Shutdown
             | Request::Quit => {}
             Request::Fm { query } => self.start_fm(query.trim()),
@@ -636,7 +697,11 @@ impl Engine {
                 tracks,
                 index,
             } => self.play_results(query, tracks, index)?,
-            Request::PlayFavorites { group, track } => self.play_favorites(group, track)?,
+            Request::PlayFavorites {
+                group,
+                track,
+                video,
+            } => self.play_favorites(group, track, video)?,
             Request::Play => self.resume()?,
             Request::Pause => self.pause(),
             Request::Toggle => match self.playback {
@@ -658,6 +723,7 @@ impl Engine {
             Request::ClearHistory => self.save_played(Vec::new())?,
             Request::AddFavorite { mut track, group } => {
                 track.online = None;
+                let track = self.rewound(track);
                 self.change_favorites(|favorites| {
                     if !favorites.iter().any(|f| f.track.same(&track)) {
                         favorites.insert(0, Favorite { group, track });
@@ -665,19 +731,13 @@ impl Engine {
                 })?;
             }
             Request::Enqueue { tracks } => self.enqueue(tracks),
-            Request::PlayQueued { track } => {
-                let at = match track {
-                    Some(track) => self.queue.iter().position(|t| TrackId::from(t) == track),
-                    None => self.next_queued(),
-                };
-                let track = self.queue.remove(at.ok_or("未找到该视频")?);
-                self.failures = 0;
-                self.start_aside(track);
+            Request::PlayQueued { track, video } => self.play_queued(track, video)?,
+            Request::Dequeue { track: Some(track) } => self.dequeue(&track),
+            Request::Dequeue { track: None } => {
+                self.queue.clear();
+                self.joining.clear();
+                self.running = None;
             }
-            Request::Dequeue { track: Some(track) } => {
-                self.queue.retain(|t| TrackId::from(t) != track);
-            }
-            Request::Dequeue { track: None } => self.queue.clear(),
             Request::SetDisliked { track, on } => self.set_disliked(track, on)?,
             Request::Login { source, browser } => self.start_login(source, browser)?,
             Request::CancelLogin => self.login = None,
@@ -755,12 +815,12 @@ impl Engine {
             self.remember_search(query);
         }
         let (backend, query) = (self.backend.clone(), query.to_owned());
-        let disliked = self.disliked.clone();
+        let unwanted = self.unwanted.clone();
         let music = self.settings.music_only;
         thread::spawn(move || {
             let response = match backend.search(source, &query, page.max(1), music, sort) {
                 Ok(mut list) => {
-                    list.retain(|t| !disliked.iter().any(|d| d.same(t)));
+                    list.retain(|t| !unwanted.contains(&t.into()));
                     Response::Results(list)
                 }
                 Err(e) => Response::Error(e.0),
@@ -861,10 +921,10 @@ impl Engine {
         self.searching -= 1;
         match result {
             Ok(list) => {
-                self.found_any |= !list.is_empty();
+                self.found_any |= list.iter().any(|t| !self.dislikes(t));
                 self.pool.add(list);
-                let disliked = &self.disliked;
-                self.pool.retain(|t| !disliked.iter().any(|d| d.same(t)));
+                let unwanted = &self.unwanted;
+                self.pool.retain(|t| !unwanted.contains(&t.into()));
             }
             Err(e) => self.error = Some(e.0),
         }
@@ -890,20 +950,69 @@ impl Engine {
         self.dirty = true;
     }
 
-    fn play_favorites(&mut self, group: Option<String>, id: Option<TrackId>) -> Result<(), String> {
+    fn play_favorites(
+        &mut self,
+        group: Option<String>,
+        id: Option<TrackId>,
+        video: Option<String>,
+    ) -> Result<(), String> {
         let list = self.favorite_list(group.as_deref());
         let track = match &id {
             Some(id) => list.into_iter().find(|t| TrackId::from(t) == *id),
-            None => list.into_iter().next(),
+            None => list.into_iter().find(|t| self.first_pick(t).is_some()),
         };
         let track = track.ok_or("未找到该收藏")?;
+        let pick = match video {
+            Some(video) => self
+                .video_index(&track.id, &video)
+                .map(|i| self.pick_at(&track.id, i)),
+            None => self.first_pick(&track),
+        };
+        let pick = pick.ok_or("未找到该视频")?;
         self.mode = Mode::Favorites { group };
         self.want_next = false;
         self.search += 1;
         self.upcoming = None;
         self.failures = 0;
-        self.start(track, true);
+        self.start_favorite(pick, true);
         Ok(())
+    }
+
+    fn start_favorite(&mut self, pick: Pick, remember: bool) {
+        self.start(pick.track, remember);
+        // 合集里的分集视频逐集放，单独收藏的只放那一集
+        self.picked = pick.place.is_some();
+        self.shelf = pick.place;
+        if let Some(Shelf { id, .. }) = self.shelf.clone() {
+            self.refresh(&id);
+        }
+    }
+
+    /// 放一个收藏时先放哪个视频。整个合集都不感兴趣时返回 `None`。
+    fn first_pick(&self, track: &Track) -> Option<Pick> {
+        let at = match track.collection {
+            Some(_) => self.wanted_from(&track.id, 0)?,
+            None => {
+                return Some(Pick {
+                    track: track.clone(),
+                    place: None,
+                });
+            }
+        };
+        Some(self.pick_at(&track.id, at))
+    }
+
+    fn pick_at(&self, id: &str, at: usize) -> Pick {
+        let track = self.albums.videos(id)[at].clone();
+        let place = Shelf {
+            id: id.to_owned(),
+            at,
+            video: track.id.clone(),
+        };
+        Pick {
+            track,
+            place: Some(place),
+        }
     }
 
     fn favorite_list(&self, group: Option<&str>) -> Vec<Track> {
@@ -914,17 +1023,58 @@ impl Engine {
         list.map(|f| f.track.clone()).collect()
     }
 
+    /// 收藏里正在放的合集，已经不在列表里的不算。
+    fn shelved(&self, list: &[Track]) -> Option<&Shelf> {
+        let shelf = self.shelf.as_ref()?;
+        let mut all = list.iter().filter(|t| t.collection.is_some());
+        all.any(|t| t.id == shelf.id).then_some(shelf)
+    }
+
     /// 收藏模式下的下一首。`None` 表示放完了。
-    fn next_favorite(&self, group: Option<&str>) -> Option<Track> {
+    fn next_favorite(&self, group: Option<&str>) -> Option<Pick> {
         let list = self.favorite_list(group);
-        let at = (self.aside.as_ref().or(self.track.as_ref()))
-            .and_then(|t| list.iter().position(|f| f.same(t)));
-        let next = at.map_or(0, |i| i + 1);
-        match list.get(next) {
-            Some(track) => Some(track.clone()),
-            None if self.settings.fav_mode == FavMode::Loop => list.first().cloned(),
-            None => None,
+        let shelved = self.shelved(&list);
+        if let Some(Shelf { id, at, video }) = shelved
+            && let Some(next) = self.wanted_from(id, self.after(id, *at, video))
+        {
+            return Some(self.pick_at(id, next));
         }
+        let at = match shelved {
+            Some(shelf) => list.iter().position(|f| f.id == shelf.id),
+            None => (self.aside.as_ref().or(self.track.as_ref()))
+                .and_then(|t| list.iter().position(|f| f.same(t))),
+        };
+        let rest = &list[at.map_or(0, |i| i + 1)..];
+        let again = match self.settings.fav_mode {
+            FavMode::Loop => &list[..],
+            FavMode::Sequential => &[],
+        };
+        let mut next = rest.iter().chain(again);
+        next.find_map(|t| self.first_pick(t))
+    }
+
+    /// 收藏模式下的上一首，到头了就从最后一个接着往前。
+    fn previous_favorite(&self, group: Option<&str>) -> Option<Pick> {
+        let list = self.favorite_list(group);
+        let shelved = self.shelved(&list);
+        if let Some(Shelf { id, at, .. }) = shelved
+            && let Some(before) = self.wanted_before(id, *at)
+        {
+            return Some(self.pick_at(id, before));
+        }
+        let at = match shelved {
+            Some(shelf) => list.iter().position(|f| f.id == shelf.id),
+            None => (self.track.as_ref()).and_then(|t| list.iter().position(|f| f.same(t))),
+        };
+        let (before, rest) = list.split_at(at.unwrap_or(0));
+        let mut before = before.iter().rev().chain(rest.iter().rev());
+        before.find_map(|track| match track.collection {
+            Some(_) => {
+                let last = self.wanted_before(&track.id, usize::MAX)?;
+                Some(self.pick_at(&track.id, last))
+            }
+            None => self.first_pick(track),
+        })
     }
 
     fn advance(&mut self, ended: bool) {
@@ -936,14 +1086,25 @@ impl Engine {
             self.start_part(track);
             return;
         }
-        if let Some(index) = self.next_queued() {
-            let track = self.queue.remove(index);
-            self.start_aside(track);
+        if let Some((index, video)) = self.next_video() {
+            self.start_video(index, video);
             return;
+        }
+        if let Some(id) = self.running.take() {
+            self.queue.retain(|t| t.id != id);
+            // 合集只有第一个进了历史，往回翻时应该先到最后放的这个
+            if let Some(track) = self.track.clone() {
+                self.remember(track);
+            }
+        }
+        while let Some(index) = self.next_queued() {
+            if self.start_queued(index) {
+                return;
+            }
         }
         match &self.mode {
             Mode::Favorites { group } => match self.next_favorite(group.as_deref()) {
-                Some(track) => self.start(track, true),
+                Some(pick) => self.start_favorite(pick, true),
                 None => self.finish(),
             },
             Mode::Results { .. } => match self.next_result() {
@@ -984,9 +1145,17 @@ impl Engine {
     }
 
     fn start_part(&mut self, track: Track) {
-        let (picked, aside) = (self.picked, self.aside.take());
+        let (picked, aside, running) = (self.picked, self.aside.take(), self.running.take());
+        if let Some(entry) = self
+            .queue
+            .iter_mut()
+            .find(|t| Some(&t.id) == running.as_ref())
+            && let Some(place) = &mut entry.collection
+        {
+            place.part = track.part;
+        }
         self.start(track, false);
-        (self.picked, self.aside) = (picked, aside);
+        (self.picked, self.aside, self.running) = (picked, aside, running);
     }
 
     /// 插播一首，放完后继续原来的随机 FM、收藏或搜索结果。
@@ -996,33 +1165,159 @@ impl Engine {
         (self.picked, self.aside) = (true, aside);
     }
 
-    /// 播放列表里接下来放哪一个。
+    /// 播放列表里接下来放哪一个，正在放的合集不算。
     fn next_queued(&mut self) -> Option<usize> {
-        if self.queue.is_empty() {
-            return None;
-        }
+        let waiting = |t: &Track| Some(&t.id) != self.running.as_ref();
+        let waiting = (0..self.queue.len()).filter(|i| waiting(&self.queue[*i]));
+        let waiting: Vec<usize> = waiting.collect();
+        let first = *waiting.first()?;
         if !self.settings.queue_shuffle {
-            return Some(0);
+            return Some(first);
         }
         let drawn = self.drawn.as_ref();
         let drawn = drawn.and_then(|d| self.queue.iter().position(|t| TrackId::from(t) == *d));
-        let index = drawn.unwrap_or_else(|| fastrand::usize(..self.queue.len()));
+        let drawn = drawn.filter(|i| waiting.contains(i));
+        let index = drawn.unwrap_or_else(|| waiting[fastrand::usize(..waiting.len())]);
         self.drawn = Some(TrackId::from(&self.queue[index]));
         Some(index)
     }
 
-    fn enqueue(&mut self, tracks: Vec<Track>) {
-        for track in tracks {
-            if !self.queue.iter().any(|t| t.same(&track)) {
-                self.queue.push(track);
+    /// 开始放播放列表里的第 `index` 个。返回假表示它没有能放的，已经移出。
+    fn start_queued(&mut self, index: usize) -> bool {
+        let (track, video) = match self.opening(index) {
+            Some(opening) => opening,
+            None => {
+                self.queue.remove(index);
+                return false;
+            }
+        };
+        match video {
+            Some(video) => {
+                let id = self.queue[index].id.clone();
+                self.aim(index, video, track.part);
+                self.start_aside(track);
+                self.refresh(&id);
+                self.running = Some(id);
+            }
+            None => {
+                self.queue.remove(index);
+                self.start_aside(track);
             }
         }
+        true
+    }
+
+    /// 播放列表里的第 `index` 个从哪个视频开始放。是合集时还有这个视频排在第几。
+    fn opening(&self, index: usize) -> Option<(Track, Option<usize>)> {
+        let entry = &self.queue[index];
+        let Some(place) = &entry.collection else {
+            return Some((entry.clone(), None));
+        };
+        let at = place.at as usize;
+        let video = self.queued_from(entry, at)?;
+        let part = if video == at { place.part } else { 0 };
+        let track = self.albums.videos(&entry.id)[video].clone();
+        Some((Track { part, ..track }, Some(video)))
+    }
+
+    fn play_queued(&mut self, id: Option<TrackId>, video: Option<String>) -> Result<(), String> {
+        let index = match &id {
+            Some(id) => self.queue.iter().position(|t| TrackId::from(t) == *id),
+            // 正放着合集就接着放它
+            None => self.running_index().or_else(|| self.next_queued()),
+        };
+        let index = index.ok_or("未找到该视频")?;
+        self.failures = 0;
+        let same = self.running_index() == Some(index);
+        if let Some(video) = video {
+            let entry = &self.queue[index].id;
+            let at = self.video_index(entry, &video).ok_or("未找到该视频")?;
+            if same {
+                self.start_video(index, at);
+                return Ok(());
+            }
+            // 点名要听的，标记过不感兴趣也放
+            let track = self.albums.videos(entry)[at].clone();
+            let id = entry.clone();
+            self.aim(index, at, 0);
+            self.start_aside(track);
+            self.refresh(&id);
+            self.running = Some(id);
+            return Ok(());
+        }
+        if same {
+            return self.resume();
+        }
+        match self.start_queued(index) {
+            true => Ok(()),
+            false => Err("该合集里的视频都已标记为不感兴趣".into()),
+        }
+    }
+
+    fn enqueue(&mut self, tracks: Vec<Track>) {
+        let mut unknown = Vec::new();
+        for mut track in tracks {
+            if self
+                .queue
+                .iter()
+                .any(|t| t.stands_for(track.source, &track.id))
+            {
+                continue;
+            }
+            if track.collection.is_some() {
+                track = self.rewound(track);
+                if let Some(place) = &mut track.collection {
+                    // 记下是整个加进来的，撤销其中一个视频时还留着
+                    place.added.push(track.id.clone());
+                }
+            } else if track.source == Source::Bilibili {
+                // 同一个合集已经在播放列表里，不用再查
+                let mut queue = self.queue.iter().filter(|t| t.collection.is_some());
+                let known = queue.find(|t| self.video_index(&t.id, &track.id).is_some());
+                if let Some(entry) = known.cloned() {
+                    self.queue.push(track);
+                    self.gather(entry, None);
+                    continue;
+                }
+                unknown.push(track.clone());
+            }
+            self.queue.push(track);
+        }
+        self.find_albums(unknown);
         if self.track.is_none() && self.playback == Playback::Stopped {
             self.failures = 0;
             self.advance(false);
         } else if self.playback == Playback::Playing {
             self.prepare_next();
         }
+    }
+
+    /// 移出一项。给的是合集里的视频时，只撤销加入它的那一次，全都撤销了才移出合集。
+    fn dequeue(&mut self, id: &TrackId) {
+        self.joining.retain(|joining| joining != id);
+        let same = |t: &Track| t.stands_for(id.source, &id.id);
+        let Some(index) = self.queue.iter().position(same) else {
+            return;
+        };
+        let entry = &mut self.queue[index];
+        let running = self.running.as_ref() == Some(&entry.id);
+        if let Some(place) = entry.collection.as_mut().filter(|_| entry.id != id.id) {
+            place.added.retain(|v| *v != id.id);
+            if !place.added.is_empty() {
+                let videos = self.albums.videos(&entry.id);
+                let whole = place.added.contains(&entry.id);
+                let first = |t: &Track| whole || place.added.contains(&t.id);
+                let first = videos.iter().position(first);
+                if let Some(at) = first.filter(|_| place.video == id.id && !running) {
+                    self.aim(index, at, 0);
+                }
+                return;
+            }
+        }
+        if running {
+            self.running = None;
+        }
+        self.queue.remove(index);
     }
 
     /// 停在这一首的末尾，再按播放会从头开始。
@@ -1044,21 +1339,27 @@ impl Engine {
             self.start_part(track);
             return;
         }
-        if let Some(track) = self.aside.take() {
-            self.start(track, false);
+        if let Some((index, at)) = self.previous_video() {
+            self.start_video(index, at);
             return;
         }
-        if let Mode::Favorites { group } = &self.mode {
-            let list = self.favorite_list(group.as_deref());
-            let at = self
-                .track
-                .as_ref()
-                .and_then(|t| list.iter().position(|f| f.same(t)));
-            let before = at.filter(|i| *i > 0).unwrap_or(list.len());
-            if let Some(track) = before.checked_sub(1).and_then(|i| list.get(i)) {
-                self.start(track.clone(), false);
-                return;
-            }
+        if let Some(track) = self.aside.take() {
+            let collection = self.queue.iter().find(|t| {
+                let place = t.collection.as_ref();
+                place.is_some_and(|c| t.source == track.source && c.video == track.id)
+            });
+            let collection = collection.map(|t| t.id.clone());
+            self.start(track, false);
+            // 插播之前在放合集的，回去之后接着放合集
+            self.picked = collection.is_some() || self.shelf_place().is_some();
+            self.running = collection;
+            return;
+        }
+        if let Mode::Favorites { group } = &self.mode
+            && let Some(pick) = self.previous_favorite(group.as_deref())
+        {
+            self.start_favorite(pick, false);
+            return;
         }
         if matches!(self.mode, Mode::Results { .. }) {
             let (tracks, at) = &self.results;
@@ -1086,13 +1387,20 @@ impl Engine {
             self.prepare(&track);
             return;
         }
-        if let Some(index) = self.next_queued() {
-            let track = self.queue[index].clone();
+        if let Some((index, at)) = self.next_video() {
+            let track = self.albums.videos(&self.queue[index].id)[at].clone();
+            self.prepare(&track);
+            return;
+        }
+        if let Some((track, _)) = self.next_queued().and_then(|index| self.opening(index)) {
             self.prepare(&track);
             return;
         }
         let next = match &self.mode {
-            Mode::Favorites { group } => self.next_favorite(group.as_deref()),
+            Mode::Favorites { group } => {
+                let next = self.next_favorite(group.as_deref());
+                next.map(|pick| pick.track)
+            }
             Mode::Results { .. } => self.next_result().map(|(_, track)| track),
             Mode::Fm { .. } => {
                 if self.upcoming.is_none() {
@@ -1114,10 +1422,7 @@ impl Engine {
     fn start(&mut self, track: Track, remember: bool) {
         self.halt();
         if remember {
-            self.history.push(track.clone());
-            if self.history.len() > MAX_HISTORY {
-                self.history.remove(0);
-            }
+            self.remember(track.clone());
         }
         self.playback = Playback::Loading;
         self.want_next = false;
@@ -1130,9 +1435,19 @@ impl Engine {
         }
         self.picked = false;
         self.aside = None;
+        self.running = None;
         self.track = Some(track);
         self.dirty = true;
         self.load();
+    }
+
+    fn remember(&mut self, track: Track) {
+        if self.history.last() != Some(&track) {
+            self.history.push(track);
+        }
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
     }
 
     /// 播放当前歌曲，直链还没有就先去取。
@@ -1218,6 +1533,28 @@ impl Engine {
             && episode(current) == episode(&track)
         {
             self.parts.clone_from(&stream.parts);
+        }
+        // 合集标记之后又更新了，新的视频取得资料时才认得出来
+        let album = result.as_ref().ok().and_then(|s| s.collection.as_ref());
+        if album.is_some_and(|id| self.disliked.iter().any(|t| t.id == *id))
+            && matches!(self.mode, Mode::Fm { .. })
+        {
+            self.unwanted.insert(id.clone());
+            if let Some(album) = album.cloned() {
+                self.refresh(&album);
+            }
+            if self
+                .upcoming
+                .take_if(|t| TrackId::from(&*t) == id)
+                .is_some()
+            {
+                self.prepare_next();
+                return;
+            }
+            if waiting && !self.picked {
+                self.advance(false);
+                return;
+            }
         }
         match result {
             Ok(stream) => {
@@ -1325,7 +1662,10 @@ impl Engine {
         }
         self.failures += 1;
         if self.failures >= MAX_FAILURES
-            || matches!(self.mode, Mode::Favorites { .. }) && self.favorites.len() < 2
+            || matches!(self.mode, Mode::Favorites { .. })
+                && self.favorites.len() < 2
+                && self.running.is_none()
+                && self.shelf.is_none()
         {
             self.halt();
             self.playback = Playback::Stopped;
@@ -1396,7 +1736,9 @@ impl Engine {
             return Ok(());
         }
         let ended = !self.is_live() && self.entry.is_none() && self.position >= self.duration;
-        if ended && !self.queue.is_empty() {
+        let waiting = |t: &Track| Some(&t.id) != self.running.as_ref();
+        let more = self.next_video().is_some() || self.queue.iter().any(waiting);
+        if ended && more {
             self.failures = 0;
             self.advance(false);
             return Ok(());
@@ -1491,39 +1833,70 @@ impl Engine {
     }
 
     fn dislikes(&self, track: &Track) -> bool {
-        self.disliked.iter().any(|d| d.same(track))
+        self.unwanted.contains(&track.into())
+    }
+
+    fn save_disliked(&mut self, disliked: Vec<Track>) -> Result<(), String> {
+        if disliked != self.disliked {
+            (self.store.save_disliked(&disliked)).map_err(|e| format!("保存失败：{e}"))?;
+            self.disliked = disliked;
+        }
+        Ok(())
     }
 
     fn set_disliked(&mut self, track: Track, on: bool) -> Result<(), String> {
+        let track = self.rewound(track);
         let id = TrackId::from(&track);
         let mut disliked = self.disliked.clone();
         disliked.retain(|d| !d.same(&track));
         if on {
-            disliked.push(track);
+            disliked.push(track.clone());
         }
-        (self.store.save_disliked(&disliked)).map_err(|e| format!("保存失败：{e}"))?;
-        self.disliked = disliked;
+        self.save_disliked(disliked)?;
+        self.list_unwanted();
         if !on {
             return Ok(());
         }
-        let wanted = |t: &Track| TrackId::from(t) != id;
+        // 标记合集时，里面的视频也都不再放
+        let mut all = HashSet::from([id.clone()]);
+        if track.collection.is_some() {
+            all.extend(self.albums.videos(&track.id).iter().map(TrackId::from));
+        }
+        let wanted = |t: &Track| !all.contains(&t.into());
+        for entry in &mut self.queue {
+            if let Some(place) = &mut entry.collection
+                && entry.source == id.source
+                && place.added.contains(&id.id)
+            {
+                // 加入之后才标记的，不再算特意要听的
+                place.added.retain(|v| *v != id.id && *v != entry.id);
+                place.added.push(entry.id.clone());
+            }
+        }
         self.pool.retain(wanted);
         self.queue.retain(wanted);
         self.aside = self.aside.take().filter(wanted);
         self.upcoming = self.upcoming.take().filter(wanted);
         self.history.retain(wanted);
         let current = self.track.as_ref().is_some_and(|t| !wanted(t));
+        let running = self.running.is_some();
+        if self.running_index().is_none() {
+            self.running = None;
+        }
         // 移出收藏之后就不知道下一首是谁了，所以先找好
         let next = match &self.mode {
-            Mode::Favorites { group } if current => self.next_favorite(group.as_deref()),
+            Mode::Favorites { group } if current && !running => {
+                self.next_favorite(group.as_deref())
+            }
             _ => None,
         };
-        self.change_favorites(|f| f.retain(|f| wanted(&f.track)))?;
+        // 合集里单独收藏的视频留着
+        self.change_favorites(|f| f.retain(|f| TrackId::from(&f.track) != id))?;
         if current {
             self.failures = 0;
-            match next.filter(wanted) {
-                Some(track) => self.start(track, true),
-                None if matches!(self.mode, Mode::Favorites { .. }) => self.finish(),
+            match next.filter(|pick| wanted(&pick.track)) {
+                Some(pick) => self.start_favorite(pick, true),
+                None if matches!(self.mode, Mode::Favorites { .. }) && !running => self.finish(),
                 None => self.advance(false),
             }
         }
@@ -1963,6 +2336,37 @@ impl Engine {
 
     // ---- 推送 ----
 
+    /// 当前视频是收藏里的合集放到的，返回合集和位置。
+    fn shelf_place(&self) -> Option<(String, usize)> {
+        let Shelf { id, at, .. } = self.shelf.clone()?;
+        let track = self.track.as_ref()?;
+        let current = (self.albums.videos(&id).get(at)).is_some_and(|t| t.same(track));
+        (current && matches!(self.mode, Mode::Favorites { .. })).then_some((id, at))
+    }
+
+    fn place(&self) -> Option<Place> {
+        let (entry, at) = match self.running_index() {
+            Some(index) => {
+                let entry = &self.queue[index];
+                let place = entry.collection.as_ref()?;
+                // 已经从合集里删掉的视频，没有第几个可说
+                let at = self.video_index(&entry.id, &place.video)?;
+                (entry, at)
+            }
+            None => {
+                let (id, at) = self.shelf_place()?;
+                let mut favorites = self.favorites.iter().map(|f| &f.track);
+                (favorites.find(|t| t.id == id)?, at)
+            }
+        };
+        Some(Place {
+            id: entry.into(),
+            number: at as u32 + 1,
+            count: entry.collection.as_ref()?.count,
+            title: entry.title.clone(),
+        })
+    }
+
     fn status(&mut self) -> Status {
         let position = self.now();
         Status {
@@ -1980,6 +2384,8 @@ impl Engine {
                     title: self.parts.get(t.part as usize)?.clone(),
                 })
             }),
+            collection: self.place(),
+            gathering: self.gathering > 0,
             position,
             duration: self.duration,
             favorites: self.favorites.clone(),

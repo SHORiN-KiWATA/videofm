@@ -20,6 +20,7 @@ fn main() {
             cover_url: String::new(),
             part: 0,
             online: None,
+            collection: None,
         };
         let begin = Instant::now();
         let stream = match sources.resolve(&track) {

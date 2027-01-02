@@ -1,5 +1,6 @@
 //! 图形界面。只显示后台的状态和发出请求，自己不决定放什么。
 
+mod collection;
 mod covers;
 mod draw;
 mod gtk;
@@ -56,6 +57,8 @@ enum Panel {
     Info,
     /// 播放列表和收藏列表，显示哪个看 [`Library`]。
     Library,
+    /// 一个合集里的全部视频。
+    Collection,
     Settings,
     Timer,
     About,
@@ -143,6 +146,7 @@ pub struct Gui {
     found: results::Found,
     saving: Option<save::Saving>,
     info: Option<Track>,
+    opened: Option<collection::Opened>,
     details: HashMap<TrackId, Result<Details, String>>,
 
     /// 引导已经走到登录这一步。
@@ -276,6 +280,7 @@ impl Gui {
             found: results::Found::default(),
             saving: None,
             info: None,
+            opened: None,
             details: HashMap::new(),
             guide_login: false,
             login_started: false,
@@ -339,6 +344,7 @@ impl Gui {
                 Event::Results(serial, source, page, result) => {
                     self.found.add(serial, source, page, result);
                 }
+                Event::Collection(id, videos) => self.show_videos(&id, videos),
                 Event::Saved(Ok(path)) => save::notify_saved(ui, "封面", &path),
                 Event::Saved(Err(e)) => {
                     notify(ui, Tone::Danger, &format!("封面保存失败：{e}"));
@@ -392,6 +398,7 @@ impl Gui {
             notify(ui, Tone::Danger, error);
         }
         self.follow_downloads(ui, &status);
+        self.notice_collections(ui, &status);
         self.reported = status.settings.clone();
         if let (Some(_), Some(old)) = (self.settings_held, &self.status) {
             status.settings = old.settings.clone();
@@ -505,6 +512,10 @@ impl Gui {
                 self.send(Request::CancelLogin);
             }
             Some(Panel::Info) => self.info = None,
+            Some(Panel::Collection) => {
+                self.opened = None;
+                self.hovered_row = None;
+            }
             _ => {}
         }
     }

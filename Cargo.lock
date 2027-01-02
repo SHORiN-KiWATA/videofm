@@ -3724,6 +3724,7 @@ dependencies = [
  "flate2",
  "md5",
  "regex",
+ "serde",
  "serde_json",
  "tungstenite",
  "ureq",

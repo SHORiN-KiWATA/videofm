@@ -46,11 +46,47 @@ pub struct Track {
     /// 搜到时直播间的人气，没有开播时为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<u32>,
+    /// 这一项是一整个合集时才有，这时标题、封面和时长等都是合集的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<Collection>,
+}
+
+/// 一个合集放到了哪里。里面的视频另外存放，见 [`protocol::Request::Collection`]。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    /// 一共有几个视频。
+    pub count: u32,
+    /// 接下来从第几个开始放，从 0 开始。
+    pub at: u32,
+    /// 那个视频的编号。
+    pub video: String,
+    /// 从那个视频的第几集开始放。
+    #[serde(default)]
+    pub part: u32,
+    /// 用户是通过加入哪几个视频加进来的。整个加进来的记合集自己的编号。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
+}
+
+impl Collection {
+    /// 显示用的说明：还没有指定从哪里放时是总数，否则是放到第几个。
+    pub fn label(&self) -> String {
+        match self.at == 0 && self.added.is_empty() {
+            true => format!("{} 个视频", self.count),
+            false => format!("第 {}/{} 个", (self.at + 1).min(self.count), self.count),
+        }
+    }
 }
 
 impl Track {
     pub fn same(&self, other: &Track) -> bool {
         self.source == other.source && self.id == other.id
+    }
+
+    /// 是这个视频，或者是通过它加进来的合集。
+    pub fn stands_for(&self, source: Source, id: &str) -> bool {
+        let added = self.collection.iter().flat_map(|c| &c.added);
+        self.source == source && (self.id == id || added.into_iter().any(|v| v == id))
     }
 
     pub fn is_live(&self) -> bool {

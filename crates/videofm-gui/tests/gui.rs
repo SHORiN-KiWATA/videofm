@@ -10,10 +10,10 @@ use std::{env, fs, io, process, thread};
 use cpui::Key;
 use cpui_test::{Harness, Role, Setup};
 use videofm_core::protocol::{
-    Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Playback, Push, Request,
-    Response, Status, Video,
+    Account, Details, Download, DownloadState, Login, LoginPhase, Mode, Place, Playback, Push,
+    Request, Response, Status, TrackId, Video,
 };
-use videofm_core::{Appearance, Favorite, Settings, Sort, Source, Track};
+use videofm_core::{Appearance, Collection, Favorite, Settings, Sort, Source, Track};
 use videofm_gui::{Gui, HEIGHT, WIDTH};
 use videofm_ipc::Connection;
 
@@ -42,6 +42,7 @@ fn track(source: Source, id: &str, title: &str, artist: &str, duration: u32) -> 
         duration,
         part: 0,
         online: None,
+        collection: None,
         url: format!("https://example.com/{id}"),
         cover_url: "http://127.0.0.1:9/none".into(),
     }
@@ -88,6 +89,8 @@ fn status() -> Status {
         },
         track: Some(favorites[0].track.clone()),
         part: None,
+        collection: None,
+        gathering: false,
         video: None,
         has_mpv: true,
         downloads: Vec::new(),
@@ -128,6 +131,46 @@ fn found(source: Source, page: u32, i: u32) -> Track {
     }
 }
 
+/// 一个 120 个视频的合集，和加入播放列表时停在第 50 个的样子。
+fn videos() -> Vec<Track> {
+    let video = |i: u32| {
+        let title = match i % 3 {
+            0 => format!(
+                "【三体 第二季】第 {} 集 黑暗森林：面壁者的最后一次公开露面，全员精读版",
+                i + 1
+            ),
+            _ => format!("第 {} 集 面壁者", i + 1),
+        };
+        track(
+            Source::Bilibili,
+            &format!("v{i}"),
+            &title,
+            "读书人",
+            1200 + i * 7,
+        )
+    };
+    (0..120).map(video).collect()
+}
+
+fn collection() -> Track {
+    Track {
+        collection: Some(Collection {
+            count: 120,
+            at: 49,
+            video: "v49".into(),
+            part: 0,
+            added: vec!["v49".into()],
+        }),
+        ..track(
+            Source::Bilibili,
+            "season/7",
+            "三体有声书全集",
+            "读书人",
+            193_000,
+        )
+    }
+}
+
 fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
     while let Some(request) = connection.receive::<Request>()? {
         match request {
@@ -158,6 +201,7 @@ fn serve(mut connection: Connection, fake: &Mutex<Fake>) -> io::Result<()> {
                 fake.lock().unwrap().sorts.push(sort);
                 connection.send(&list)?;
             }
+            Request::Collection { .. } => connection.send(&Response::Results(videos()))?,
             Request::Describe { .. } => {
                 let details = Details {
                     quality: "AAC · 319 kbps".into(),
@@ -508,6 +552,107 @@ fn queueing_results() {
     t.shot("disliked");
     t.click("取消不感兴趣");
     t.sent(&["set_disliked", "b4", "\"on\":false"]);
+}
+
+#[test]
+fn collections() {
+    let mut with = status();
+    with.queue = with.played.clone();
+    let mut t = Test::new("collections", with);
+    t.click("播放列表");
+    t.fake.lock().unwrap().status.queue[1] = collection();
+    t.run(300);
+    let notice = "已加入合集“三体有声书全集”，共 120 个视频";
+    assert!(t.ui.find(Role::Status, notice).is_some());
+    t.shot("collection-added");
+    t.run(3000);
+    t.shot("collection-queue");
+    let row = t.ui.get(Role::Label, "三体有声书全集").rect();
+    let row = (row.x + 20.0, row.y + 10.0);
+    t.ui.move_to(row);
+    t.run(200);
+    t.shot("collection-hover");
+    for (button, parts) in [
+        ("收藏", ["add_favorite", "season/7"]),
+        ("播放合集", ["play_queued", "season/7"]),
+    ] {
+        t.click(button);
+        t.sent(&parts);
+    }
+
+    t.click("播放列表");
+    t.ui.click_at(row);
+    t.run(400);
+    assert!(
+        t.has("从这里开始") && t.has("第 50 集 面壁者"),
+        "直接看到要放的"
+    );
+    assert!(!t.has("第 2 集 面壁者"));
+    t.shot("collection");
+    let video = t.ui.get(Role::Label, "第 51 集 面壁者").rect();
+    let video = (video.x + 20.0, video.y + 8.0);
+    t.ui.move_to(video);
+    t.run(200);
+    t.shot("collection-video");
+    t.click("视频信息");
+    t.click("关闭");
+    assert!(t.has("从这里开始"), "返回时还在原处");
+    t.ui.move_to((video.0 + 1.0, video.1));
+    t.run(200);
+    t.click("收藏这个视频");
+    t.sent(&["add_favorite", "v50"]);
+    t.click("跳过这个视频，不再播放");
+    t.sent(&["set_disliked", "v50", "\"on\":true"]);
+    t.ui.click_at(video);
+    t.run(300);
+    t.sent(&["play_queued", "season/7", "\"video\":\"v50\""]);
+
+    t.fake.lock().unwrap().status.collection = Some(Place {
+        id: TrackId::from(&collection()),
+        number: 60,
+        count: 120,
+        title: "三体有声书全集".into(),
+    });
+    t.run(200);
+    t.shot("collection-player");
+    assert!(t.has("LiSA · 合集 60/120"));
+    t.click("播放列表");
+    t.ui.click_at(row);
+    t.run(400);
+    assert!(t.has("第 60 集 面壁者") && !t.has("从这里开始"));
+    t.click("播放");
+    t.sent(&["play_queued", "season/7"]);
+    t.click("播放列表");
+    t.ui.click_at(row);
+    t.run(400);
+    t.click("移出播放列表");
+    t.sent(&["dequeue", "season/7"]);
+    t.fake.lock().unwrap().status.queue.remove(1);
+    t.run(300);
+    assert!(t.has("红莲华 (THE FIRST TAKE)"), "移出后回到播放列表");
+
+    let mut with = status();
+    with.settings.appearance = Appearance::Light;
+    let mut entry = collection();
+    entry.collection.as_mut().unwrap().at = 0;
+    entry.collection.as_mut().unwrap().added.clear();
+    with.disliked.push(entry.clone());
+    with.favorites[1].track = entry;
+    let mut t = Test::new("collection-favorite", with);
+    t.favorites();
+    t.shot("collection-favorites");
+    let row = t.ui.get(Role::Label, "三体有声书全集").rect();
+    t.ui.click_at((row.x + 20.0, row.y + 10.0));
+    t.run(400);
+    assert!(t.has("第 2 集 面壁者") && !t.has("从这里开始"));
+    t.shot("collection-light");
+    let video = t.ui.get(Role::Label, "第 3 集 面壁者").rect();
+    t.ui.click_at((video.x + 20.0, video.y + 8.0));
+    t.run(300);
+    let group = "\"group\":\"日语\"";
+    t.sent(&["play_favorites", "season/7", "\"video\":\"v2\"", group]);
+    open_menu(&mut t, "不感兴趣列表");
+    t.shot("collection-disliked");
 }
 
 #[test]

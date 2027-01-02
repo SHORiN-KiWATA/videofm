@@ -231,10 +231,20 @@ impl Gui {
                     let about = format!("第 {number}/{count} 集 · {}", part.title);
                     (t.title.clone(), about)
                 }
-                None => (t.title.clone(), t.artist.clone()),
+                None => match &status.collection {
+                    Some(place) => {
+                        let (number, count) = (place.number, place.count);
+                        let about = format!("{} · 合集 {number}/{count}", t.artist);
+                        (t.title.clone(), about)
+                    }
+                    None => (t.title.clone(), t.artist.clone()),
+                },
             },
         };
-        let mode = self.describe_mode();
+        let mode = match &status.collection {
+            Some(place) => format!("合集：{}", place.title),
+            None => self.describe_mode(),
+        };
         ui.column().w(frame.width).mt(20).gap(2).children(|ui| {
             let line = ui
                 .text(&title)

@@ -90,6 +90,7 @@ mod tests {
             duration: 200,
             part: 0,
             online: None,
+            collection: None,
             url: String::new(),
             cover_url: String::new(),
         })

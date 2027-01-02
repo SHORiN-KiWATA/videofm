@@ -449,7 +449,7 @@ impl Gui {
         !tracks.is_empty() && tracks.iter().all(has)
     }
 
-    fn toggle_favorite(&mut self, tracks: &[Track]) {
+    pub(crate) fn toggle_favorite(&mut self, tracks: &[Track]) {
         if self.all_favorite(tracks) {
             let tracks = tracks.iter().map(TrackId::from).collect();
             self.send(Request::RemoveFavorites { tracks });
@@ -469,7 +469,7 @@ impl Gui {
         let mut found = self.found.lists.values().flat_map(|l| &l.tracks);
         // 搜索结果页正在显示时，列表暂时取了出来
         let searching = self.panels.last() == Some(&Panel::Search);
-        match searching || found.any(|t| t.same(track)) {
+        match searching || found.any(|t| track.stands_for(t.source, &t.id)) {
             true => self.found.query.clone(),
             false => "默认收藏".into(),
         }
@@ -491,9 +491,15 @@ impl Gui {
         }
         self.hovered_row = None;
         ui.request_repaint();
-        match tracks.len() {
-            1 => notify(ui, Tone::Neutral, "已标记为不感兴趣"),
-            n => notify(ui, Tone::Neutral, &format!("已将 {n} 个视频标记为不感兴趣")),
+        match tracks {
+            [one] if one.collection.is_some() => {
+                notify(ui, Tone::Neutral, "已将整个合集标记为不感兴趣");
+            }
+            [_] => notify(ui, Tone::Neutral, "已标记为不感兴趣"),
+            _ => {
+                let n = tracks.len();
+                notify(ui, Tone::Neutral, &format!("已将 {n} 个视频标记为不感兴趣"));
+            }
         }
     }
 

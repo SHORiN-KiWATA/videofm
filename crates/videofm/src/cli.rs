@@ -29,8 +29,10 @@ const HELP: &str = "\
   search <关键词>  列出搜索结果；加 --play <编号> 从该结果开始播放，
                    加 --queue <编号,编号> 加入播放列表，加 --sort views 按播放量、newest 按最新排序，
                    加 --live 列出正在直播的直播间
-  queue [play|remove <编号>|clear]
-                   查看播放列表，播放或移出其中一个，或清空
+  queue [play|remove|fav|dislike <编号>|clear]
+                   查看播放列表，播放、移出、收藏其中一个或标记为不感兴趣，或清空；
+                   视频属于合集时以整个合集加入，queue show <编号> 列出里面的视频，
+                   queue play <编号> <第几个> 从其中一个开始播放
   status           查看播放状态
   play / pause / toggle / next / prev
   seek <位置>      90、1:30、+15、-15
@@ -41,7 +43,7 @@ const HELP: &str = "\
   video [close]    用 mpv 看当前视频；close 关闭视频，接着听
   download [文件]  下载当前视频，默认保存到下载目录
   fav              收藏或取消收藏当前歌曲
-  favs [play|remove|rename]
+  favs [play|show|remove|rename]
   dislike          不感兴趣：换下一首，以后不再播放
   disliked [remove <编号>]
                    查看不感兴趣列表，或取消其中一个
@@ -373,14 +375,50 @@ impl Cli {
         match args {
             [] => self.list(list.iter(), "播放列表为空"),
             ["clear"] => self.act(Request::Dequeue { track: None }, |_| done("已清空")),
+            ["show", number] => {
+                let videos = self.videos(&mut connection, pick(list.iter(), number)?)?;
+                self.list(videos.iter(), "")
+            }
             ["play", number] => self.play(Request::PlayQueued {
                 track: Some(pick(list.iter(), number)?.into()),
+                video: None,
             }),
+            ["play", number, video] => {
+                let entry = pick(list.iter(), number)?;
+                let videos = self.videos(&mut connection, entry)?;
+                self.play(Request::PlayQueued {
+                    track: Some(entry.into()),
+                    video: Some(pick(videos.iter(), video)?.id.clone()),
+                })
+            }
+            ["fav", number] => {
+                let track = pick(list.iter(), number)?.clone();
+                let group = "默认收藏".into();
+                self.act(Request::AddFavorite { track, group }, |_| done("已收藏"))
+            }
+            ["dislike", number] => {
+                let track = pick(list.iter(), number)?.clone();
+                let request = Request::SetDisliked { track, on: true };
+                self.act(request, |_| done("已标记为不感兴趣"))
+            }
             ["remove", number] => {
                 let track = Some(pick(list.iter(), number)?.into());
                 self.act(Request::Dequeue { track }, |_| done("已移出播放列表"))
             }
             _ => usage("queue 的参数无效"),
+        }
+    }
+
+    /// 一个合集里的全部视频。
+    fn videos(&self, connection: &mut Connection, entry: &Track) -> Outcome<Vec<Track>> {
+        if entry.collection.is_none() {
+            return usage(format!("“{}”不是合集", entry.title));
+        }
+        let track = entry.into();
+        match connection.request(&Request::Collection { track })? {
+            Response::Results(videos) => Ok(videos),
+            Response::Error(e) => Err(Failure::Failed(e)),
+            _ => Err(Failure::Failed("后台返回了无效数据".into())),
         }
     }
 
@@ -404,7 +442,8 @@ impl Cli {
         }
         let query = words.join(" ");
         let mut connection = service::connect(&self.paths)?;
-        let settings = self.ask(&mut connection, &Request::Status)?.settings;
+        let before = self.ask(&mut connection, &Request::Status)?;
+        let settings = before.settings;
         let mut lists = Vec::new();
         let mut sources = settings.sources();
         // 直播单独列出，不和视频混在一起
@@ -440,9 +479,25 @@ impl Cli {
                 .split(',')
                 .map(|n| pick(tracks.iter(), n.trim()).cloned());
             let tracks = chosen.collect::<Outcome<Vec<_>>>()?;
-            let status = self.ask(&mut connection, &Request::Enqueue { tracks })?;
+            let request = Request::Enqueue {
+                tracks: tracks.clone(),
+            };
+            let mut status = self.ask(&mut connection, &request)?;
+            let end = Instant::now() + WAIT;
+            while self.wait && status.gathering && Instant::now() < end {
+                thread::sleep(Duration::from_millis(50));
+                status = self.ask(&mut connection, &Request::Status)?;
+            }
+            if let Some(error) = status.error.filter(|e| Some(e) != before.error.as_ref()) {
+                eprintln!("{error}");
+            }
             let count = status.queue.len();
-            let text = format!("已加入播放列表，共 {count} 个待播放");
+            let mut text = format!("已加入播放列表，共 {count} 项待播放");
+            for entry in status.queue.iter().filter(|t| t.collection.is_some()) {
+                if tracks.iter().any(|t| entry.stands_for(t.source, &t.id)) {
+                    text += &format!("\n整个合集一起加入：{}", entry.title);
+                }
+            }
             return self.tell((text, json!({ "queued": count })));
         }
         if let Some(number) = play {
@@ -806,17 +861,27 @@ impl Cli {
                 }
                 print(&text)
             }
+            ["show", number] => {
+                let id = pick(number)?;
+                let entry = list.iter().find(|f| TrackId::from(&f.track) == id);
+                let entry = entry.expect("刚从列表里取出来的");
+                let videos = self.videos(&mut connection, &entry.track)?;
+                self.list(videos.iter(), "")
+            }
             ["play"] => self.play(Request::PlayFavorites {
                 group: None,
                 track: None,
+                video: None,
             }),
             ["play", "-g", group] => self.play(Request::PlayFavorites {
                 group: Some((*group).into()),
                 track: None,
+                video: None,
             }),
             ["play", number] => self.play(Request::PlayFavorites {
                 group: None,
                 track: Some(pick(number)?),
+                video: None,
             }),
             ["remove", numbers @ ..] if !numbers.is_empty() => {
                 let tracks = numbers
@@ -895,6 +960,9 @@ fn brief(number: usize, t: &Track) -> Value {
         "artist": t.artist,
         "source": t.source,
     });
+    if let Some(place) = &t.collection {
+        value["collection"] = json!({ "count": place.count, "next": place.at + 1 });
+    }
     match (t.is_live(), t.online) {
         (false, _) => value["duration"] = json!(t.duration),
         (true, Some(online)) => value["online"] = json!(online),
@@ -910,6 +978,10 @@ fn line(number: usize, t: &Track, prefix: &str) -> String {
         // 收藏和历史里不知道现在有没有开播
         (true, None) => String::new(),
         (false, _) => t.length(),
+    };
+    let time = match &t.collection {
+        Some(place) => format!("{time}  合集，{}", place.label()),
+        None => time,
     };
     format!(
         "{number}  {prefix}{}  {}  {source} {time}\n",
@@ -945,6 +1017,12 @@ fn summary(s: &Status) -> Value {
     }
     if let Some(part) = &s.part {
         put("part", json!(format!("{}/{}", part.number, part.count)));
+    }
+    if let Some(place) = &s.collection {
+        put(
+            "collection",
+            json!({ "title": place.title, "at": format!("{}/{}", place.number, place.count) }),
+        );
     }
     put("mode", json!(s.mode));
     put("volume", json!(s.settings.volume));
@@ -992,8 +1070,12 @@ fn describe(status: &Status) -> String {
         ),
         None => format!("{state}\n{mode}\n"),
     };
+    if let Some(place) = &status.collection {
+        let (number, count) = (place.number, place.count);
+        text += &format!("合集：{}，第 {number}/{count} 个\n", place.title);
+    }
     if !status.queue.is_empty() {
-        text += &format!("播放列表还有 {} 个\n", status.queue.len());
+        text += &format!("播放列表还有 {} 项\n", status.queue.len());
     }
     if let Some((left, _)) = status.timer {
         text += &format!("{} 后暂停\n", format_time(left));

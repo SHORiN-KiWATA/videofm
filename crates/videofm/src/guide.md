@@ -11,6 +11,8 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm search 三体 --sort views      按播放量排序，newest 按最新，recommended 为网站推荐顺序；播放或排队时要带上同样的 --sort，编号才对得上
     videofm search 周杰伦 --live           列出正在直播的直播间（也可以写房间号或直播间链接），同样可以加 --play、--queue、--sort
     videofm queue            查看播放列表；queue play 2 立即播放，queue remove 2 移出，queue clear 清空
+    videofm queue show 2     第 2 项是合集时列出里面的视频；queue play 2 5 从合集的第 5 个开始播放
+    videofm queue fav 2      收藏播放列表的第 2 项，queue dislike 2 标记为不感兴趣；是合集时对整个合集生效
     videofm status           查看播放状态
     videofm next             下一首（prev 上一首）
     videofm pause            暂停（play 继续，toggle 切换）
@@ -27,6 +29,10 @@ videofm 按关键词从 Bilibili 和 YouTube 播放音频：可以按关键词�
     videofm history          查看搜索过的关键词，history clear 清空
     videofm gui              打开界面（会一直占用终端，直到关窗）
     videofm quit             停止播放，退出后台并关闭窗口
+
+## 合集
+
+Bilibili 视频属于某个合集时，加入播放列表的是整个合集，只占一项，从加入的那个视频开始按顺序播放到末尾，放完才移出（正在放的合集也算在待播放的项数里）。同一个合集再加入别的视频不会多出一项。`next` 换到合集里的下一个视频；要跳过整个合集，用 `queue remove` 移出后再 `next`。收藏播放列表里的合集，收藏的也是整个合集，`favs show 3` 列出里面的视频。
 
 ## 直播
 

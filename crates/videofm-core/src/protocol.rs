@@ -23,6 +23,9 @@ pub enum Request {
     PlayFavorites {
         group: Option<String>,
         track: Option<TrackId>,
+        /// `track` 是合集时，从里面的哪个视频开始。不指定则从第一个开始。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video: Option<String>,
     },
     Play,
     Pause,
@@ -63,15 +66,23 @@ pub enum Request {
         track: Track,
         group: String,
     },
-    /// 加入播放列表，已经在里面的不重复加。
+    /// 加入播放列表，已经在里面的不重复加。视频属于某个合集时，随后会换成整个合集，
+    /// 从这个视频开始放。
     Enqueue {
         tracks: Vec<Track>,
     },
     /// 马上播放播放列表里的一个，不指定则按播放顺序取。
     PlayQueued {
         track: Option<TrackId>,
+        /// `track` 是合集时，从里面的哪个视频开始。不指定则接着放。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        video: Option<String>,
     },
-    /// 移出播放列表，不指定则全部清空。
+    /// 播放列表、收藏或不感兴趣列表里一个合集的全部视频，返回 [`Response::Results`]。
+    Collection {
+        track: TrackId,
+    },
+    /// 移出播放列表，不指定则全部清空。给的是合集里的视频时，撤销的是加入它的那一次。
     Dequeue {
         track: Option<TrackId>,
     },
@@ -212,6 +223,17 @@ pub struct Part {
     pub title: String,
 }
 
+/// 合集放到了哪个视频。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    pub id: TrackId,
+    /// 从 1 开始。
+    pub number: u32,
+    pub count: u32,
+    /// 合集的标题。
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Video {
@@ -282,12 +304,18 @@ pub struct Status {
     /// 当前视频有多集时才有。
     #[serde(default)]
     pub part: Option<Part>,
+    /// 当前视频是从合集里放到的才有。
+    #[serde(default)]
+    pub collection: Option<Place>,
+    /// 正在查刚加入的视频属于哪个合集。
+    #[serde(default)]
+    pub gathering: bool,
     pub position: f64,
     pub duration: f64,
     /// 当前歌曲是否已收藏。
     pub favorite: bool,
     pub favorites: Vec<Favorite>,
-    /// 播放列表，当前视频放完后依次播放，放过的会移出。
+    /// 播放列表，当前视频放完后依次播放，放过的会移出。合集整个放完才移出。
     #[serde(default)]
     pub queue: Vec<Track>,
     /// 搜索过的关键词，最近的在前。
@@ -357,7 +385,8 @@ impl Status {
     }
 
     pub fn queued(&self, track: &Track) -> bool {
-        self.queue.iter().any(|t| t.same(track))
+        let mut queue = self.queue.iter();
+        queue.any(|t| t.stands_for(track.source, &track.id))
     }
 
     pub fn dislikes(&self, track: &Track) -> bool {

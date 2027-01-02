@@ -224,6 +224,7 @@ fn resolve(track: &Track, browser: Option<&str>) -> Result<Stream, Error> {
         published: data["timestamp"].as_i64(),
         parts: Vec::new(),
         title: None,
+        collection: None,
     })
 }
 
@@ -334,6 +335,7 @@ fn parse_track(item: &Value) -> Option<Track> {
         // 直播、频道和播放列表没有时长，跳过
         part: 0,
         online: None,
+        collection: None,
         duration: item["duration"].as_f64().filter(|d| *d >= 1.0)? as u32,
         url: format!("https://www.youtube.com/watch?v={id}"),
         cover_url: item["thumbnails"]

@@ -40,6 +40,17 @@ pub struct Stream {
     pub parts: Vec<String>,
     /// 直播间现在的标题，随时会变。
     pub title: Option<String>,
+    /// 属于哪个合集，是 [`Album::entry`] 的编号。
+    pub collection: Option<String>,
+}
+
+/// 一个合集和里面的全部视频。
+#[derive(Debug, Clone)]
+pub struct Album {
+    /// 代表整个合集的一项，停在查询时给的那个视频上。
+    pub entry: Track,
+    /// 顺序和网站上的一致。
+    pub videos: Vec<Track>,
 }
 
 /// 看视频需要的地址。
@@ -130,6 +141,14 @@ impl Sources {
             Source::Bilibili => self.bilibili.resolve(track),
             Source::Youtube => self.youtube.resolve(track),
             Source::BiliLive => self.bilibili.listen_live(track),
+        }
+    }
+
+    /// 视频所在的合集，不属于任何合集时返回 `None`。只有 Bilibili 有。
+    pub fn album(&self, track: &Track) -> Result<Option<Album>, Error> {
+        match track.source {
+            Source::Bilibili => self.bilibili.album(track),
+            Source::Youtube | Source::BiliLive => Ok(None),
         }
     }
 

@@ -17,6 +17,7 @@ fn main() {
             duration: 0,
             part: 0,
             online: None,
+            collection: None,
             cover_url: String::new(),
         };
         let sources = videofm_source::Sources::default();

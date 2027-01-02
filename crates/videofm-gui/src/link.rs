@@ -25,6 +25,8 @@ pub enum Event {
     Details(TrackId, Result<Details, String>),
     /// 第几次搜索、哪个音源、第几页的结果。
     Results(u64, Source, u32, Result<Vec<Track>, String>),
+    /// 一个合集里的全部视频。
+    Collection(TrackId, Result<Vec<Track>, String>),
     /// 封面保存到了哪里。
     Saved(Result<PathBuf, String>),
     Error(String),
@@ -205,6 +207,18 @@ impl Link {
                 Ok(_) => Err("后台返回了无效数据".into()),
             };
             Event::Details(id, result)
+        });
+    }
+
+    pub fn collection(&self, id: TrackId) {
+        let request = Request::Collection { track: id.clone() };
+        self.ask(request, |response| {
+            let result = match response {
+                Ok(Response::Results(list)) => Ok(list),
+                Ok(Response::Error(e)) | Err(e) => Err(e),
+                Ok(_) => Err("后台返回了无效数据".into()),
+            };
+            Event::Collection(id, result)
         });
     }
 

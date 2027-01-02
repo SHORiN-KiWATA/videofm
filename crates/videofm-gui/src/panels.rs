@@ -66,6 +66,7 @@ impl Gui {
             Panel::Disliked => "不感兴趣列表",
             Panel::Info => "视频信息",
             Panel::Library => "",
+            Panel::Collection => "合集",
             Panel::Settings => "设置",
             Panel::Timer => "定时暂停",
             Panel::About => "关于",
@@ -117,6 +118,7 @@ impl Gui {
                 Library::Queue => self.queue(ui),
                 Library::Favorites => self.favorites(ui),
             },
+            Panel::Collection => self.collection(ui),
             Panel::Settings => self.settings(ui),
             Panel::Timer => ui.column().fill().px(12).children(|ui| self.timer(ui)),
             Panel::About => self.about(ui),
@@ -588,7 +590,10 @@ impl Gui {
         let ids: Vec<_> = self.status().queue.iter().map(TrackId::from).collect();
         match self.library_toolbar(ui, &ids, order, "移出所选视频") {
             Some(Tool::PlayAll) => {
-                self.send(Request::PlayQueued { track: None });
+                self.send(Request::PlayQueued {
+                    track: None,
+                    video: None,
+                });
                 self.close_all();
             }
             Some(Tool::Order) => self.change_settings(ui, |s| s.queue_shuffle = !shuffle),
@@ -604,9 +609,11 @@ impl Gui {
         let list = list.row_key(|i| TrackId::from(&queue[i]));
         let list = list.show(|ui, i| {
             let track = Some(TrackId::from(&queue[i]));
-            match self.library_row(ui, &queue[i], false, "移出播放列表") {
+            let playing = self.status().collection.as_ref();
+            let current = playing.is_some_and(|c| Some(&c.id) == track.as_ref());
+            match self.library_row(ui, &queue[i], current, "移出播放列表") {
                 Some(RowAct::Play) => {
-                    self.send(Request::PlayQueued { track });
+                    self.send(Request::PlayQueued { track, video: None });
                     self.close_all();
                 }
                 Some(RowAct::Remove) => self.send(Request::Dequeue { track }),
@@ -835,18 +842,34 @@ impl Gui {
         let row = track_row(ui).bg(background);
         let (_, row) = row.children_with_response(|ui| {
             song_cell(ui, &look, track, cover, false, |_| {});
+            let collection = track.collection.is_some();
             if selecting {
                 ui.row()
                     .px(6)
                     .children(|ui| picked_mark(ui, &look, selected));
+            } else if collection && !hovered {
+                let arrow = ui.canvas(16, 16).pointer_events_none();
+                arrow.paint(|p| {
+                    let area = Rect::new(0.0, 0.0, 16.0, 16.0);
+                    p.icon(IconName::ChevronRight, area, look.dim);
+                });
             } else if hovered {
                 ui.row().children(|ui| {
                     let button = |icon, label| {
                         IconButton::new(&look, Glyph::Icon(icon), label).size(32.0, 16.0)
                     };
-                    let info = button(IconName::Info, "视频信息").show(ui, &look);
-                    if activated(ui, &info) {
-                        self.show_info(track.clone());
+                    if collection {
+                        // 点这一行是进去看，播放另有按钮
+                        let play = IconButton::new(&look, Glyph::Play, "播放合集").size(32.0, 16.0);
+                        let play = play.show(ui, &look);
+                        if activated(ui, &play) {
+                            act = Some(RowAct::Play);
+                        }
+                    } else {
+                        let info = button(IconName::Info, "视频信息").show(ui, &look);
+                        if activated(ui, &info) {
+                            self.show_info(track.clone());
+                        }
                     }
                     // 移出这个列表用最右边的按钮，就不重复了
                     let skip = match self.library {
@@ -881,7 +904,10 @@ impl Gui {
             self.selecting = true;
             self.toggle_selected(&id);
         } else if row.clicked() {
-            act = Some(RowAct::Play);
+            match track.collection {
+                Some(_) => self.open_collection(ui, track),
+                None => act = Some(RowAct::Play),
+            }
         }
         act
     }
@@ -958,7 +984,10 @@ impl Gui {
         let track = &favorite.track;
         let status = self.status();
         let current = matches!(status.mode, Mode::Favorites { .. })
-            && status.track.as_ref().is_some_and(|t| t.same(track));
+            && match &status.collection {
+                Some(playing) => playing.id == track.into(),
+                None => status.track.as_ref().is_some_and(|t| t.same(track)),
+            };
         match self.library_row(ui, track, current, "取消收藏") {
             Some(RowAct::Play) => {
                 let group = match self.status().settings.fav_scope {
@@ -981,7 +1010,11 @@ impl Gui {
     }
 
     fn play_favorites(&mut self, group: Option<String>, track: Option<TrackId>) {
-        self.send(Request::PlayFavorites { group, track });
+        self.send(Request::PlayFavorites {
+            group,
+            track,
+            video: None,
+        });
         self.close_all();
     }
 
@@ -1462,15 +1495,30 @@ fn song_cell(
                 ui.image(&cover.bitmap).size(w, h);
             });
         }
+        if let Some(place) = &track.collection {
+            let mark = ui.row().absolute().right(3).bottom(3).h(14).px(3).gap(2);
+            let mark = mark.rounded(4).items_center().bg(Color::hex(0).alpha(0.7));
+            mark.children(|ui| {
+                ui.canvas(10, 10).pointer_events_none().paint(|p| {
+                    p.icon(IconName::List, Rect::new(0.0, 0.0, 10.0, 10.0), WHITE);
+                });
+                let count = ui.text(place.count).text_size(9).line_height(14);
+                count.text_color(WHITE).tabular_nums(true);
+            });
+        }
         over(ui);
     });
     ui.column().w_fill().opacity(opacity).children(|ui| {
         let title = ui.text(&track.title).line_height(20).font_medium().w_fill();
         title.truncate();
         let (source, time) = (track.source.label(), track.length());
-        let about = match faded {
-            true => ui.text(format_args!("不感兴趣 · {} · {source}", track.artist)),
-            false => ui.text(format_args!("{} · {source} · {time}", track.artist)),
+        let about = match &track.collection {
+            Some(place) => {
+                let label = place.label();
+                ui.text(format_args!("合集 · {label} · {} · {time}", track.artist))
+            }
+            None if faded => ui.text(format_args!("不感兴趣 · {} · {source}", track.artist)),
+            None => ui.text(format_args!("{} · {source} · {time}", track.artist)),
         };
         let about = about.text_size(12).line_height(17).muted();
         about.w_fill().truncate();

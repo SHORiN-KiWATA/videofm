@@ -71,6 +71,7 @@ mod tests {
             duration: 1,
             part: 1,
             online: None,
+            collection: None,
             url: String::new(),
             cover_url: String::new(),
         };

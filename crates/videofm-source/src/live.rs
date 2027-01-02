@@ -98,6 +98,7 @@ impl Bilibili {
             published: room["live_time"].as_str().and_then(parse_beijing_time),
             parts: Vec::new(),
             title: room["title"].as_str().map(plain_text),
+            collection: None,
         })
     }
 
@@ -183,6 +184,7 @@ fn parse_room(room: &Value) -> Option<Track> {
         online: room["online"]
             .as_u64()
             .map(|n| n.min(u32::MAX.into()) as u32),
+        collection: None,
         url: format!("https://live.bilibili.com/{id}"),
         cover_url: secure(cover.find(|url| !url.is_empty()).unwrap_or_default()),
     })

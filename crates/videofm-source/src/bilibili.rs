@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -5,13 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
+use serde::Deserialize;
 use serde_json::Value;
 use ureq::Agent;
-use videofm_core::{Sort, Source, Track};
+use videofm_core::{Collection, Sort, Source, Track};
 
 use crate::danmaku::{self, Comments, Rules};
 use crate::download::{self, Part, Progress};
-use crate::{Error, Relay, Stream, Video};
+use crate::{Album, Error, Relay, Stream, Video};
 
 /// 1080p 的编号，更高的是大会员专享。
 const MAX_QUALITY: u64 = 80;
@@ -380,7 +382,142 @@ impl Bilibili {
                     .collect(),
             },
             title: None,
+            collection: view["ugc_season"]["id"].as_u64().map(collection_id),
         })
+    }
+
+    pub fn album(&self, track: &Track) -> Result<Option<Album>, Error> {
+        let request = self.agent.get(format!("{API}/web-interface/view"));
+        let request = request.header("Referer", REFERER);
+        let request = request.header("Cookie", self.cookie()?);
+        let response = request.query("bvid", &track.id).call();
+        let reply: Result<Reply, _> = response.and_then(|mut r| r.body_mut().read_json());
+        let reply = reply.map_err(|e| bad(&e.to_string()))?;
+        check(reply.code, &reply.message)?;
+        Ok(reply.data.and_then(|view| parse_album(view, &track.id)))
+    }
+}
+
+/// 视频的资料里和合集有关的部分。合集大时资料有一兆多，只取用得到的，省内存。
+#[derive(Deserialize)]
+struct Reply {
+    code: i64,
+    #[serde(default)]
+    message: String,
+    data: Option<View>,
+}
+
+#[derive(Deserialize)]
+struct View {
+    owner: Person,
+    ugc_season: Option<Season>,
+}
+
+#[derive(Default, Deserialize)]
+struct Person {
+    #[serde(default)]
+    mid: u64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct Season {
+    id: u64,
+    #[serde(default)]
+    mid: u64,
+    title: String,
+    #[serde(default)]
+    cover: String,
+    sections: Vec<Section>,
+}
+
+#[derive(Deserialize)]
+struct Section {
+    #[serde(default)]
+    episodes: Vec<Item>,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    bvid: String,
+    title: String,
+    arc: Archive,
+}
+
+#[derive(Deserialize)]
+struct Archive {
+    #[serde(default)]
+    pic: String,
+    #[serde(default)]
+    duration: u32,
+    #[serde(default)]
+    author: Person,
+}
+
+/// 合集和视频的编号放在一起用，开头加上标记才不会混淆。
+fn collection_id(season: u64) -> String {
+    format!("season/{season}")
+}
+
+/// 从视频 `id` 的资料里读出它所在的合集。只有一个视频的合集和单个视频没有区别，不算。
+fn parse_album(view: View, id: &str) -> Option<Album> {
+    let (owner, season) = (view.owner.name, view.ugc_season?);
+    // 合集里可以有别人的视频，建合集的不一定是这个视频的作者
+    let mut all = season.sections.iter().flat_map(|s| &s.episodes);
+    let maker = all.find(|item| item.arc.author.mid == season.mid);
+    let maker = maker.map(|item| item.arc.author.name.clone());
+    let maker = maker.filter(|name| !name.is_empty());
+    let mut seen = HashSet::new();
+    let items = season.sections.into_iter().flat_map(|s| s.episodes);
+    let items = items.filter(|item| !item.bvid.is_empty() && seen.insert(item.bvid.clone()));
+    let videos: Vec<Track> = items.map(|item| item.into_track(&owner)).collect();
+    let at = videos.iter().position(|t| t.id == id)?;
+    if videos.len() < 2 {
+        return None;
+    }
+    let (mid, number) = (season.mid, season.id);
+    let entry = Track {
+        id: collection_id(number),
+        source: Source::Bilibili,
+        title: season.title.trim().to_owned(),
+        artist: maker.unwrap_or(owner),
+        part: 0,
+        online: None,
+        collection: Some(Collection {
+            count: videos.len() as u32,
+            at: at as u32,
+            video: id.to_owned(),
+            part: 0,
+            added: Vec::new(),
+        }),
+        duration: videos
+            .iter()
+            .fold(0, |sum, t| sum.saturating_add(t.duration)),
+        url: format!("https://space.bilibili.com/{mid}/lists/{number}?type=season"),
+        cover_url: secure(&season.cover),
+    };
+    Some(Album { entry, videos })
+}
+
+impl Item {
+    fn into_track(self, owner: &str) -> Track {
+        let artist = match self.arc.author.name {
+            name if name.is_empty() => owner.to_owned(),
+            name => name,
+        };
+        Track {
+            url: format!("https://www.bilibili.com/video/{}", self.bvid),
+            id: self.bvid,
+            source: Source::Bilibili,
+            title: self.title.trim().to_owned(),
+            artist,
+            part: 0,
+            online: None,
+            collection: None,
+            duration: self.arc.duration,
+            cover_url: secure(&self.arc.pic),
+        }
     }
 }
 
@@ -420,14 +557,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 fn unwrap(mut body: Value) -> Result<Value, Error> {
-    match body["code"].as_i64() {
-        Some(0) => Ok(body["data"].take()),
-        Some(-404 | 62002) => Err(bad("视频已失效")),
-        code => Err(bad(&format!(
-            "{} ({})",
-            body["message"].as_str().unwrap_or("未知错误"),
-            code.unwrap_or(-1)
-        ))),
+    let message = body["message"].as_str().unwrap_or_default();
+    check(body["code"].as_i64().unwrap_or(-1), message)?;
+    Ok(body["data"].take())
+}
+
+/// 接口返回的代码，0 是成功。
+fn check(code: i64, message: &str) -> Result<(), Error> {
+    match (code, message) {
+        (0, _) => Ok(()),
+        (-404 | 62002, _) => Err(bad("视频已失效")),
+        (_, "") => Err(bad(&format!("未知错误 ({code})"))),
+        _ => Err(bad(&format!("{message} ({code})"))),
     }
 }
 
@@ -460,6 +601,7 @@ fn parse_track(item: &Value) -> Option<Track> {
         artist: plain_text(item["author"].as_str().unwrap_or_default()),
         part: 0,
         online: None,
+        collection: None,
         duration: parse_duration(item["duration"].as_str()?)?,
         url: format!("https://www.bilibili.com/video/{id}"),
         cover_url: secure(cover),
@@ -507,6 +649,7 @@ pub(crate) fn plain_text(html: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn cleans_titles() {
@@ -517,6 +660,53 @@ mod tests {
         assert_eq!(plain_text("1 < 2 <em"), "1 < 2 <em");
         assert_eq!(plain_text("&amp;lt;"), "&lt;");
         assert_eq!(plain_text("Nobody&#x27;s"), "Nobody's");
+    }
+
+    #[test]
+    fn reads_collections() {
+        let episode = |id: &str, name: &str| {
+            let mid = if name == "别人" { 9 } else { 1 };
+            json!({
+                "bvid": id,
+                "title": format!("第 {id} 集"),
+                "arc": {
+                    "duration": 60,
+                    "pic": "http://a/b.jpg",
+                    "author": { "mid": mid, "name": name },
+                },
+            })
+        };
+        let view = |sections: Value| {
+            json!({
+                "owner": { "name": "作者" },
+                "ugc_season": {
+                    "id": 7, "mid": 9, "title": "合集", "cover": "", "sections": sections,
+                },
+            })
+        };
+        let both = view(json!([
+            { "episodes": [episode("a", ""), episode("b", "别人")] },
+            { "episodes": [episode("c", ""), episode("a", "")] },
+        ]));
+        let read =
+            |view: &Value, id: &str| parse_album(serde_json::from_value(view.clone()).unwrap(), id);
+        let album = read(&both, "b").unwrap();
+        let ids: Vec<_> = album.videos.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b", "c"], "各小节接在一起，重复的只算一次");
+        assert_eq!(album.videos[0].artist, "作者");
+        assert_eq!(album.videos[1].artist, "别人");
+        assert_eq!(
+            (album.entry.id.as_str(), album.entry.duration),
+            ("season/7", 180)
+        );
+        assert_eq!(album.entry.artist, "别人", "建合集的人");
+        let place = album.entry.collection.unwrap();
+        assert_eq!((place.count, place.at, place.video.as_str()), (3, 1, "b"));
+
+        assert!(read(&both, "z").is_none(), "不在里面");
+        let one = view(json!([{ "episodes": [episode("a", "")] }]));
+        assert!(read(&one, "a").is_none(), "只有一个视频");
+        assert!(read(&json!({ "owner": {} }), "a").is_none());
     }
 
     #[test]

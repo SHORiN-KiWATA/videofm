@@ -26,6 +26,7 @@ pub struct Store {
     account: PathBuf,
     browser: PathBuf,
     session: PathBuf,
+    albums: PathBuf,
 }
 
 impl Store {
@@ -39,6 +40,7 @@ impl Store {
             account: data_dir.join("bilibili.json"),
             browser: data_dir.join("youtube.json"),
             session: data_dir.join("session.json"),
+            albums: data_dir.join("collections"),
         }
     }
 
@@ -84,6 +86,7 @@ impl Store {
                 cover_url: String::new(),
                 part: 0,
                 online: None,
+                collection: None,
             },
         };
         Ok(saved.into_iter().map(fill).collect())
@@ -122,6 +125,25 @@ impl Store {
 
     pub fn save_session(&self, session: &Session) -> io::Result<()> {
         write(&self.session, session)
+    }
+
+    /// 合集 `id` 里的视频存在哪里。编号用作文件名，不认识的写法一律不存。
+    fn album(&self, id: &str) -> Option<PathBuf> {
+        let number = id.strip_prefix("season/")?;
+        let valid = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        valid.then(|| self.albums.join(format!("season-{number}.json")))
+    }
+
+    pub fn load_album(&self, id: &str) -> io::Result<Option<Vec<Track>>> {
+        self.album(id).map_or(Ok(None), |path| read(&path))
+    }
+
+    pub fn save_album(&self, id: &str, videos: &[Track]) -> io::Result<()> {
+        self.album(id).map_or(Ok(()), |path| write(&path, videos))
+    }
+
+    pub fn remove_album(&self, id: &str) -> io::Result<()> {
+        self.album(id).map_or(Ok(()), |path| remove(&path))
     }
 
     pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
